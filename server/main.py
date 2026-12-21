@@ -265,6 +265,88 @@ MESSAGES = {
 }
 
 
+
+# ---------------------------------------------------------------- event log + lifetime stats
+def log_page(frm=None, to=None):
+    url = "https://api.torn.com/user/?selections=log"
+    if frm:
+        url += f"&from={int(frm)}"
+    if to:
+        url += f"&to={int(to)}"
+    raw = torn(url).get("log") or {}
+    rows = []
+    for lid, e in raw.items():
+        ts = e.get("timestamp")
+        if not ts:
+            continue
+        rows.append({"ts": now_iso(ts), "_t": int(ts), "log_id": str(lid), "log_type": to_int(e.get("log")),
+                     "title": e.get("title"), "category": e.get("category"),
+                     "data": json.dumps(e.get("data") or {}), "params": json.dumps(e.get("params") or {})})
+    return rows
+
+
+def strip(rows):
+    return [{k: v for k, v in r.items() if k != "_t"} for r in rows]
+
+
+def sync_log(state, budget_s=50):
+    """Backfills the whole event log (newest to oldest), then keeps it current. Duplicates are removed by the log_clean view."""
+    st = state.setdefault("log", {})
+    if st.get("error_until", 0) > time.time():
+        return 0
+    start, loaded = time.time(), 0
+    try:
+        # new entries since the last run
+        if st.get("newest"):
+            to = None
+            while time.time() - start < budget_s:
+                rows = log_page(frm=st["newest"], to=to)
+                rows = [r for r in rows if r["_t"] >= st["newest"]]
+                if not rows:
+                    break
+                bq_load("log", strip(rows))
+                loaded += len(rows)
+                st["newest_seen"] = max(st.get("newest_seen", 0), max(r["_t"] for r in rows))
+                if len(rows) < 100:
+                    break
+                to = min(r["_t"] for r in rows)
+                time.sleep(0.7)
+            st["newest"] = max(st["newest"], st.pop("newest_seen", 0))
+        # backfill older history
+        while not st.get("backfill_done") and time.time() - start < budget_s:
+            rows = log_page(to=st.get("cursor"))
+            if st.get("cursor"):
+                rows = [r for r in rows if r["_t"] <= st["cursor"]]
+            if not rows:
+                st["backfill_done"] = True
+                break
+            bq_load("log", strip(rows))
+            loaded += len(rows)
+            st["newest"] = max(st.get("newest") or 0, max(r["_t"] for r in rows))
+            oldest = min(r["_t"] for r in rows)
+            if len(rows) < 100 or oldest == st.get("cursor"):
+                st["backfill_done"] = True
+            st["cursor"] = oldest
+            st["backfilled"] = st.get("backfilled", 0) + len(rows)
+            time.sleep(0.7)
+        st.pop("error", None)
+    except Exception as e:
+        st["error"] = str(e)
+        st["error_until"] = time.time() + 6 * 3600
+        print("log sync:", e)
+    return loaded
+
+
+def sync_personalstats(state):
+    day = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    if state.get("ps_day") == day:
+        return False
+    ps = torn("https://api.torn.com/user/?selections=personalstats").get("personalstats") or {}
+    bq_load("personalstats", [{"ts": now_iso(), "day": day, "stats": json.dumps(ps)}])
+    state["ps_day"] = day
+    return True
+
+
 # ---------------------------------------------------------------- web plumbing
 @app.after_request
 def cors(resp):
@@ -512,11 +594,18 @@ def task_track():
                 seen[str(r["item_id"])] = now
                 sent += 1
 
+    log_rows = 0
+    try:
+        sync_personalstats(state)
+    except Exception as e:
+        errors.append(f"personalstats: {e}")
+    log_rows = sync_log(state, budget_s=50)
+
     if json.dumps(state, sort_keys=True) != before:
         gcs_put("state.json", state)
     if errors:
         print("track errors:", errors)
-    return jsonify(ok=not errors, alerts=sent, market_rows=len(rows), errors=errors)
+    return jsonify(ok=not errors, alerts=sent, market_rows=len(rows), log_rows=log_rows, log=state.get("log"), errors=errors)
 
 
 if __name__ == "__main__":
