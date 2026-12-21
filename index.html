@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Torn goal dashboard</title>
+<style>
+:root{color-scheme:dark;--bg:#14171a;--pn:#1d2226;--ln:#2c3338;--ink:#e4e7e4;--mut:#93a0a6;--acc:#8fc93a;--warn:#f0a43a;--bad:#e5534b;--blue:#5aa9e6}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+a{color:var(--blue)}
+h2{font-size:18px;margin:0 0 10px}h3{font-size:15px;margin:0 0 8px;color:var(--mut);font-weight:600}
+button,input,select,textarea{font:inherit;color:var(--ink);background:#262c31;border:1px solid var(--ln);border-radius:6px;padding:8px 10px}
+button{cursor:pointer;min-height:40px}button.pri{background:var(--acc);color:#111;border:0;font-weight:700}
+button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
+input[type=checkbox]{width:18px;height:18px;accent-color:var(--acc)}
+.wrap{max-width:1240px;margin:0 auto;padding:0 16px}
+header{background:#0e1113;border-bottom:3px solid var(--acc);position:sticky;top:0;z-index:5}
+header .wrap{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding-block:10px}
+header b{font-size:18px;margin-right:auto}
+#status{color:var(--mut);font-size:13px}
+nav{display:flex;gap:6px;overflow-x:auto;padding:10px 16px;max-width:1240px;margin:0 auto}
+nav button{flex:none;background:transparent}nav button.on{background:var(--acc);color:#111;border-color:var(--acc);font-weight:700}
+section{display:none;padding-bottom:40px}section.on{display:block}
+.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr))}
+.card{background:var(--pn);border:1px solid var(--ln);border-radius:10px;padding:14px}
+.big{font-size:28px;font-weight:800;line-height:1.1}
+.mut{color:var(--mut);font-size:13px}
+.bar{height:10px;background:#2b3237;border-radius:5px;overflow:hidden;margin:6px 0}.bar i{display:block;height:100%;background:var(--acc)}
+.row{display:flex;justify-content:space-between;gap:10px;align-items:baseline;padding:4px 0;border-bottom:1px solid #262c31}
+.rec{display:flex;gap:10px;padding:10px;border-radius:8px;background:#232a2f;margin-bottom:8px;border-left:4px solid var(--mut)}
+.rec.p0{border-color:var(--bad)}.rec.p1{border-color:var(--warn)}.rec.p2{border-color:var(--blue)}
+.rec b{display:block}
+table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #2a3035;white-space:nowrap}th{color:var(--mut);font-weight:600}
+td.n,th.n{text-align:right}.scroll{overflow-x:auto}
+.good{color:var(--acc)}.warn{color:var(--warn)}.bad{color:var(--bad)}
+.check label{display:flex;gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid #262c31;cursor:pointer}
+.check label.done span{color:var(--mut);text-decoration:line-through}
+.form{display:grid;gap:10px;grid-template-columns:repeat(auto-fill,minmax(min(100%,260px),1fr))}
+.form label{display:grid;gap:4px;font-size:13px;color:var(--mut)}
+textarea{min-height:140px;width:100%}
+#toast{position:fixed;right:16px;bottom:16px;display:grid;gap:8px;z-index:9}
+#toast div{background:#0e1113;border:1px solid var(--acc);padding:10px 14px;border-radius:8px;max-width:320px}
+.pill{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;background:#2b3237}
+svg{display:block;width:100%}
+</style>
+</head>
+<body>
+<header><div class="wrap"><b>Torn goal dashboard</b><span id="status">Not connected</span><button id="refresh">Refresh</button><button id="notifBtn">Enable alerts</button></div></header>
+<nav id="nav"></nav>
+
+<div class="wrap">
+<section id="now">
+  <div class="grid" style="grid-template-columns:minmax(0,1fr)">
+    <div class="card"><h2>What to do now</h2><div id="recs"></div></div>
+  </div>
+  <div class="grid" id="bars" style="margin-top:12px"></div>
+</section>
+
+<section id="goals">
+  <div class="grid" id="goalCards"></div>
+  <div class="card" style="margin-top:12px"><h2>Battle stats history</h2><p class="mut">One snapshot a day (TCT), from the GitHub tracker plus this browser. It needs a few days of data before the trend means much.</p><svg id="chart" height="180"></svg></div>
+  <div class="card" style="margin-top:12px"><h2>Crime skills (typed in by you)</h2><p class="mut">The API doesn't give clean Crimes 2.0 skill levels, so update these yourself. The recommendations use them.</p><div class="scroll"><table id="crimeTbl"></table></div></div>
+</section>
+
+<section id="today">
+  <div class="card"><h2>Today's checklist <span class="mut" id="tctDate"></span></h2><p class="mut">Resets at 00:00 TCT (05:30 IST).</p><div class="check" id="checklist"></div></div>
+</section>
+
+<section id="money">
+  <div class="grid" id="moneyCards"></div>
+</section>
+
+<section id="market">
+  <div class="card"><h2>Item market flips</h2>
+  <p class="mut">Compares the cheapest item market listing with Torn's market value after your fee setting. A deal means buy at the listing and resell near market value. You still buy and sell by hand.</p>
+  <button class="pri" id="scanBtn">Scan watchlist</button> <span class="mut" id="scanStatus"></span>
+  <div class="scroll" style="margin-top:10px"><table id="mktTbl"></table></div></div>
+</section>
+
+<section id="stocks">
+  <div class="card"><h2>Stock benefit blocks</h2><p class="mut">Type the $ value you'd get from one payout (for item benefits, use the item's market value). It works out yearly ROI and payback per block.</p><div class="scroll"><table id="stkTbl"></table></div></div>
+</section>
+
+<section id="travel">
+  <div class="card"><h2>Travel profit per hour</h2>
+  <p class="mut">Abroad stock and prices come from YATA's public travel export (a third-party site that Torn players feed). Profit uses Torn market value minus your fee, × capacity, over the round trip. Ticket cost isn't included.</p>
+  <button class="pri" id="travelBtn">Load abroad prices</button> <span class="mut" id="travelStatus"></span>
+  <div class="scroll" style="margin-top:10px"><table id="trvTbl"></table></div></div>
+</section>
+
+<section id="settings">
+  <div class="card"><h2>Settings</h2>
+  <div class="form">
+    <label>Torn API key (Limited Access)<input id="key" type="password" autocomplete="off"></label>
+    <label><span><input type="checkbox" id="remember"> Remember key on this computer</span></label>
+    <label>Refresh every (seconds, min 30)<input id="s_poll" type="number" min="30"></label>
+    <label>Warn when cash on hand is over ($)<input id="s_cashMax" type="number"></label>
+    <label>Travel capacity (items)<input id="s_capacity" type="number"></label>
+    <label>Flight time multiplier (1 standard, 0.7 airstrip, 0.3 business)<input id="s_speed" type="number" step="0.05"></label>
+    <label>Selling fee % (used in flips and travel)<input id="s_fee" type="number" step="0.5"></label>
+    <label>Flag a deal at % profit or more<input id="s_deal" type="number" step="0.5"></label>
+    <label>Goal level<input id="s_goalLevel" type="number"></label>
+    <label>Balanced-stats goal (total)<input id="s_statGoal" type="number"></label>
+    <label>NNB targets (comma separated)<input id="s_nnb"></label>
+    <label><span><input type="checkbox" id="s_xanax"> I'm using Xanax (alert when the drug cooldown clears)</span></label>
+    <label><span><input type="checkbox" id="s_autoscan"> Rescan market watchlist every 10 min</span></label>
+  </div>
+  <div class="form" style="margin-top:10px">
+    <label>Market watchlist (one item name per line)<textarea id="s_watch"></textarea></label>
+    <label>Education plan (code, then course name, one per line)<textarea id="s_edu"></textarea></label>
+  </div>
+  <p><button class="pri" id="saveBtn">Save settings</button> <span class="mut" id="saveMsg"></span></p>
+  <p class="mut">The key stays in this browser only and is sent nowhere except api.torn.com. Make a Limited Access key under Settings → API Keys in Torn. Calls are capped well under Torn's 100-per-minute limit. This page only reads data and never takes actions in the game.</p>
+  </div>
+</section>
+</div>
+<div id="toast"></div>
+
+<script>
+{
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const LS={get(k,d){try{const v=localStorage.getItem('tgd_'+k);return v==null?d:JSON.parse(v)}catch(e){return d}},set(k,v){try{localStorage.setItem('tgd_'+k,JSON.stringify(v))}catch(e){}}};
+const DEF={poll:60,cashMax:200000,capacity:14,speed:1,fee:5,deal:8,goalLevel:15,statGoal:20000,nnb:'36,41',xanax:false,autoscan:false,
+ watch:['Xanax','Ecstasy','Lollipop','Box of Chocolates','Bag of Bon Bons','Energy Drink','Camel Plushie','Panda Plushie','Lion Plushie','Dahlia','Orchid','Ceibo Flower','Edelweiss'].join('\n'),
+ edu:['CMT2570 Fundamentals Of Computer Architecture','CMT2128 Overclocking','CMT2129 Advanced Overclocking'].join('\n')};
+let S={...DEF,...LS.get('settings',{})};
+let key=LS.get('key','')||sessionKey();
+function sessionKey(){try{return sessionStorage.getItem('tgd_key')||''}catch(e){return ''}}
+let U=null, T=LS.get('tornCache',null), ITEMS=LS.get('items',null), MKT=LS.get('mkt',[]), FOREIGN=null;
+let pollTimer=null, calls=[], prevAlert=null;
+const crimesDef=[['Bootlegging',48,50],['Graffiti East Side tags',50,500],['Search for Cash',50,100],['Shoplifting',15,50],['Card Skimming',10,50],['Disposal',1,25],['Cracking',4,25]];
+let CR=LS.get('crimes',crimesDef);
+
+const fmtN=n=>n==null||isNaN(n)?'–':Math.round(n).toLocaleString('en-US');
+const fmt$=n=>n==null||isNaN(n)?'–':(n<0?'-$':'$')+Math.abs(Math.round(n)).toLocaleString('en-US');
+const fmtT=s=>{if(s==null)return '–';s=Math.max(0,Math.round(s));if(s===0)return 'now';const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60),x=s%60;return d?`${d}d ${h}h`:h?`${h}h ${String(m).padStart(2,'0')}m`:m?`${m}m ${String(x).padStart(2,'0')}s`:`${x}s`};
+const tct=()=>new Date().toISOString().slice(0,10);
+const live=s=>s==null||!U?null:Math.max(0,s-(Date.now()-U._t)/1000);
+
+/* ---------- API ---------- */
+async function api(url){
+  if(!key) throw new Error('Add your API key in Settings');
+  calls=calls.filter(t=>Date.now()-t<60000);
+  while(calls.length>=70){await new Promise(r=>setTimeout(r,2000));calls=calls.filter(t=>Date.now()-t<60000)}
+  calls.push(Date.now());
+  const u=url+(url.includes('?')?'&':'?')+'key='+encodeURIComponent(key)+'&comment=goaldash';
+  const r=await fetch(u);const d=await r.json();
+  if(d.error) throw new Error(`Torn API error ${d.error.code}: ${d.error.error}`);
+  return d;
+}
+function setStatus(t,cls){$('status').innerHTML=`<span class="${cls||''}">${esc(t)}</span> · ${calls.filter(x=>Date.now()-x<60000).length} calls/min`}
+
+async function refreshUser(){
+  const d=await api('https://api.torn.com/user/?selections=profile,bars,cooldowns,travel,money,battlestats,workstats,education,networth,refills,stocks');
+  d._t=Date.now();U=d;snapshot();
+}
+async function refreshTorn(force){
+  if(!force&&T&&Date.now()-T._t<10*60000)return;
+  const d=await api('https://api.torn.com/torn/?selections=bank,stocks,education');
+  let pm=null;try{pm=(await api('https://api.torn.com/market/?selections=pointsmarket')).pointsmarket}catch(e){}
+  const edu={};for(const [id,c] of Object.entries(d.education||{}))edu[id]={name:c.name,code:c.code||'',dur:c.duration};
+  const stk={};for(const [id,s] of Object.entries(d.stocks||{}))stk[id]={name:s.name,acr:s.acronym,price:s.current_price,ben:s.benefit||{}};
+  let ptLow=null;if(pm){for(const o of Object.values(pm)){if(ptLow==null||o.cost<ptLow)ptLow=o.cost}}
+  T={_t:Date.now(),bank:d.bank||{},edu,stk,ptLow};LS.set('tornCache',T);
+}
+async function refreshItems(){
+  if(ITEMS&&Date.now()-ITEMS._t<24*3600000)return;
+  const d=await api('https://api.torn.com/torn/?selections=items');
+  const m={};for(const [id,i] of Object.entries(d.items||{}))m[id]=[i.name,i.market_value||0,i.type||''];
+  ITEMS={_t:Date.now(),m};LS.set('items',ITEMS);
+}
+async function refreshAll(force){
+  if(!key){setStatus('Add your API key in Settings','warn');render();return}
+  try{setStatus('Refreshing…');await refreshUser();await refreshTorn(force);await refreshItems();setStatus('Updated '+new Date().toLocaleTimeString(),'good')}
+  catch(e){setStatus(e.message,'bad')}
+  render();checkAlerts();
+}
+function startPoll(){clearInterval(pollTimer);pollTimer=setInterval(()=>refreshAll(false),Math.max(30,+S.poll||60)*1000)}
+
+/* ---------- history ---------- */
+function snapshot(){
+  const h=LS.get('hist',{});const b=U.battlestats?U:U;
+  h[tct()]={total:U.total??((U.strength||0)+(U.defense||0)+(U.speed||0)+(U.dexterity||0)),str:U.strength,def:U.defense,spd:U.speed,dex:U.dexterity,man:U.manual_labor,int:U.intelligence,end:U.endurance,lvl:U.level,nw:U.networth?.total};
+  LS.set('hist',h);
+}
+let REMOTE={};
+const HIST=()=>({...REMOTE,...LS.get('hist',{})});
+function rate(field,days=14){
+  const h=HIST();const ks=Object.keys(h).sort().slice(-days);if(ks.length<2)return null;
+  const a=h[ks[0]][field],b=h[ks[ks.length-1]][field];const dd=(Date.parse(ks[ks.length-1])-Date.parse(ks[0]))/864e5;
+  return a==null||b==null||dd<=0?null:(b-a)/dd;
+}
+
+/* ---------- helpers on data ---------- */
+function stats(){if(!U)return null;const s={Strength:U.strength||0,Defense:U.defense||0,Speed:U.speed||0,Dexterity:U.dexterity||0};const total=Object.values(s).reduce((a,b)=>a+b,0);const low=Object.entries(s).sort((a,b)=>a[1]-b[1])[0][0];return {s,total,low}}
+function eduPlan(){return S.edu.split('\n').map(l=>l.trim()).filter(Boolean).map(l=>{const [code,...r]=l.split(/\s+/);return {code,name:r.join(' ')||code}})}
+function findCourse(p){if(!T||!T.edu)return null;const e=Object.entries(T.edu);
+  return (e.find(([,c])=>c.code&&c.code.toUpperCase()===p.code.toUpperCase())||e.find(([,c])=>c.name.toLowerCase()===p.name.toLowerCase())||e.find(([,c])=>c.name.toLowerCase()===p.code.toLowerCase()))?.[0]||null}
+function eduStatus(){
+  if(!U)return [];const done=new Set((U.education_completed||[]).map(String));const cur=String(U.education_current||'');
+  return eduPlan().map(p=>{const id=findCourse(p);return {...p,id,st:id&&done.has(id)?'done':id&&id===cur?'current':'todo'}});
+}
+function nextCourse(){const n=eduStatus().find(x=>x.st==='todo');return n?`${n.code} ${n.name}`:null}
+const BANKD={'1w':7,'2w':14,'1m':30,'2m':60,'3m':90};
+function bankRates(){if(!T||!T.bank)return [];return Object.entries(T.bank).filter(([k])=>BANKD[k]).map(([k,v])=>{const apr=parseFloat(v)/100,d=BANKD[k];return {k,apr,d,eff:Math.pow(1+apr*d/365,365/d)-1}}).sort((a,b)=>b.eff-a.eff)}
+function crimeAdvice(){
+  const g=n=>CR.find(c=>c[0].startsWith(n));const boot=g('Bootlegging'),gr=g('Graffiti');
+  if(boot&&+boot[1]<+boot[2])return `Bootlegging ${boot[1]} → ${boot[2]} on safe actions first. Skip anything that risks a critical fail or jail.`;
+  if(gr&&+gr[1]<+gr[2])return `Graffiti on East Side (${gr[1]}/${gr[2]} tags for 5★). Put leftovers into safe 90%+ Shoplifting.`;
+  return 'Spend it on your safest 90%+ crimes to keep pushing NNB.';
+}
+function checklistItems(){return ['Disposal: Bury General Waste','Disposal: Burn Old Furniture','Disposal: Sink Broken Appliance','Disposal: Sink Building Debris','Nerve: Bootlegging / Graffiti East Side','Card skimmers checked','Faction OC checked (no travel if one is close)','Energy spent in the gym','Logged in for job (ask about trains)']}
+function checklistLeft(){const c=LS.get('check',{});const day=c[tct()]||{};return checklistItems().filter(i=>!day[i]).length}
+
+/* ---------- recommendations ---------- */
+function recs(){
+  if(!U)return [{p:2,t:'Connect your account',d:'Paste a Limited Access API key in Settings and save.'}];
+  const r=[],b=U.bars||{},cd=U.cooldowns||{},tr=U.travel||{},st=stats();
+  const eL=live(b.energy?.fulltime),nL=live(b.nerve?.fulltime),tl=live(tr.time_left);
+  if(tr.time_left&&tl>0)r.push({p:1,t:`Flying to ${tr.destination}`,d:`Lands in ${fmtT(tl)}.`});
+  if(b.happy&&b.happy.current>b.happy.maximum)r.push({p:0,t:'Happy is above max: train now',d:`Happy ${fmtN(b.happy.current)}/${fmtN(b.happy.maximum)} drops back on the next quarter-hour tick. Dump energy into ${st.low}.`});
+  if(b.energy){if(eL<=0)r.push({p:0,t:'Energy is full: train',d:st.total<S.statGoal?`You're under ${fmtN(S.statGoal)} total, so train ${st.low} (your lowest stat).`:'Train per your plan.'});else r.push({p:2,t:`Energy full in ${fmtT(eL)}`,d:`${b.energy.current}/${b.energy.maximum}`})}
+  if(b.nerve){if(nL<=0)r.push({p:0,t:'Nerve is full: do crimes',d:crimeAdvice()});else r.push({p:2,t:`Nerve full in ${fmtT(nL)}`,d:crimeAdvice()})}
+  if(new Date().getUTCHours()<2){const day=(LS.get('check',{})[tct()])||{};if(checklistItems().slice(0,4).some(i=>!day[i]))r.push({p:0,t:'New TCT day: run Disposal jobs',d:'Bury waste, burn furniture, sink appliance, sink debris. Safe actions only.'})}
+  if(live(cd.booster)>0)r.push({p:1,t:'Booster cooldown is active',d:`${fmtT(live(cd.booster))} left. No beer or alcohol, keep the slot for candy on jump days.`});
+  if(S.xanax&&live(cd.drug)<=0)r.push({p:1,t:'Drug cooldown is clear',d:'Ready for your next Xanax.'});
+  if(U.education_timeleft!=null&&live(U.education_timeleft)<=0&&!U.education_current)r.push({p:0,t:'No course running',d:`Enroll in ${nextCourse()||'your next course'} now. Every idle day delays the plan.`});
+  else if(U.education_timeleft>0)r.push({p:2,t:`Course ends in ${fmtT(live(U.education_timeleft))}`,d:`Next up: ${nextCourse()||'plan complete'}`});
+  const cb=U.city_bank;const br=bankRates()[0];
+  if(cb&&(!cb.amount||live(cb.time_left)<=0))r.push({p:0,t:'Bank investment is free: reinvest',d:br?`Best right now: ${br.k} at ${(br.apr*100).toFixed(2)}% APR (≈${(br.eff*100).toFixed(1)}%/yr if rolled).`:'Check City Bank rates.'});
+  if(U.money_onhand>S.cashMax)r.push({p:1,t:'Cash on hand can be mugged',d:`${fmt$(U.money_onhand)} on hand. Park it in the PULP vault.`});
+  if(U.level<S.goalLevel)r.push({p:2,t:`Level ${U.level} → ${S.goalLevel}`,d:`${S.goalLevel-U.level} levels to go before international travel unlocks.`});
+  const left=checklistLeft();if(left)r.push({p:2,t:`${left} daily checklist items open`,d:'See the Today tab.'});
+  const deals=MKT.filter(x=>x.deal);if(deals.length)r.push({p:1,t:`${deals.length} market deal${deals.length>1?'s':''} on the watchlist`,d:deals.slice(0,4).map(x=>`${x.name} (+${x.pct.toFixed(0)}%)`).join(', ')});
+  const nnb=b.nerve?.maximum;const tg=S.nnb.split(',').map(Number).filter(Boolean).find(x=>x>nnb);if(nnb&&tg)r.push({p:2,t:`NNB ${nnb} → ${tg}`,d:'NNB grows from crime success, not OCs. Keep using all your nerve on safe crimes.'});
+  return r.sort((a,b)=>a.p-b.p);
+}
+
+/* ---------- alerts ---------- */
+function alertState(){
+  if(!U)return {};const b=U.bars||{},cd=U.cooldowns||{};const s={};
+  if(b.energy)s.energy=live(b.energy.fulltime)<=0;
+  if(b.nerve)s.nerve=live(b.nerve.fulltime)<=0;
+  if(b.happy)s.happy=b.happy.current>b.happy.maximum;
+  s.booster=live(cd.booster)<=0;if(S.xanax)s.drug=live(cd.drug)<=0;
+  s.edu=U.education_timeleft!=null&&live(U.education_timeleft)<=0;
+  s.landed=U.travel?live(U.travel.time_left)<=0:true;
+  s.bank=U.city_bank?(!U.city_bank.amount||live(U.city_bank.time_left)<=0):false;
+  s.cash=U.money_onhand>S.cashMax;
+  for(const m of MKT)if(m.deal)s['deal_'+m.id]=true;
+  return s;
+}
+const ALERT_TXT={energy:['Energy full','Time to train.'],nerve:['Nerve full','Time for crimes.'],happy:['Happy over max','Train before the next quarter-hour tick.'],booster:['Booster cooldown clear','Candy/booster slot is free.'],drug:['Drug cooldown clear','Ready for the next Xanax.'],edu:['Course finished','Enroll in the next course.'],landed:['Landed','Your flight has landed.'],bank:['Bank investment finished','Reinvest your cash.'],cash:['Cash can be mugged','Move it to the vault.']};
+function checkAlerts(){
+  const s=alertState();if(!U)return;
+  if(prevAlert){for(const [k,v] of Object.entries(s)){if(v&&!prevAlert[k]){if(k.startsWith('deal_')){const m=MKT.find(x=>'deal_'+x.id===k);if(m)notify('Market deal: '+m.name,`${fmt$(m.low)} vs value ${fmt$(m.mv)} (+${m.pct.toFixed(0)}%)`)}else if(ALERT_TXT[k])notify(...ALERT_TXT[k])}}}
+  prevAlert=s;
+}
+let actx=null;
+function beep(){try{actx=actx||new AudioContext();const o=actx.createOscillator(),g=actx.createGain();o.frequency.value=880;g.gain.value=.06;o.connect(g).connect(actx.destination);o.start();o.stop(actx.currentTime+.18)}catch(e){}}
+function notify(t,b){
+  const d=document.createElement('div');d.innerHTML=`<b>${esc(t)}</b><br><span class="mut">${esc(b)}</span>`;$('toast').append(d);setTimeout(()=>d.remove(),9000);
+  if('Notification' in window&&Notification.permission==='granted'){try{new Notification(t,{body:b})}catch(e){}}
+  beep();document.title='● '+t;setTimeout(()=>document.title='Torn goal dashboard',15000);
+}
+
+/* ---------- render ---------- */
+const TABS=[['now','Now'],['goals','Goals'],['today','Today'],['money','Money & bank'],['market','Market flips'],['stocks','Stocks'],['travel','Travel'],['settings','Settings']];
+function tab(id){document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===id));document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('on',b.dataset.t===id));LS.set('tab',id)}
+$('nav').innerHTML=TABS.map(([id,n])=>`<button data-t="${id}">${n}</button>`).join('');
+$('nav').addEventListener('click',e=>{const t=e.target.dataset.t;if(t)tab(t)});
+
+function tm(sec){return sec==null?'–':`<span class="tm" data-end="${U._t+sec*1000}">${fmtT(live(sec))}</span>`}
+function bar(cur,max,col){const p=max?Math.min(100,cur/max*100):0;return `<div class="bar"><i style="width:${p}%;${col?'background:'+col:''}"></i></div>`}
+
+function render(){
+  $('recs').innerHTML=recs().map(r=>`<div class="rec p${r.p}"><div><b>${esc(r.t)}</b><span class="mut">${esc(r.d)}</span></div></div>`).join('')||'<p class="mut">Nothing urgent.</p>';
+  if(!U){renderChecklist();renderCrimes();return}
+  const b=U.bars||{},cd=U.cooldowns||{};
+  const bc=(n,o,col)=>o?`<div class="card"><h3>${n}</h3><div class="big">${fmtN(o.current)}<span class="mut"> / ${fmtN(o.maximum)}</span></div>${bar(o.current,o.maximum,col)}<div class="mut">${o.fulltime>0?'Full in '+tm(o.fulltime):'Full'}</div></div>`:'';
+  $('bars').innerHTML=bc('Energy',b.energy)+bc('Nerve',b.nerve,'var(--bad)')+bc('Happy',b.happy,'var(--warn)')+bc('Life',b.life,'var(--blue)')+
+   `<div class="card"><h3>Cooldowns</h3><div class="row"><span>Drug</span><b>${tm(cd.drug)}</b></div><div class="row"><span>Booster</span><b>${tm(cd.booster)}</b></div><div class="row"><span>Medical</span><b>${tm(cd.medical)}</b></div><div class="row"><span>Energy refill used today</span><b>${U.refills?.energy_refill_used?'yes':'no'}</b></div></div>`+
+   `<div class="card"><h3>Status</h3><div class="row"><span>Level</span><b>${U.level}</b></div><div class="row"><span>Travel</span><b>${U.travel?.time_left>0?esc(U.travel.destination)+' · '+tm(U.travel.time_left):esc(U.travel?.destination||'Torn')}</b></div><div class="row"><span>Faction</span><b>${esc(U.faction?.faction_name||'–')}</b></div><div class="row"><span>Job</span><b>${esc(U.job?.position||'–')}</b></div><div class="row"><span>State</span><b>${esc(U.status?.description||'–')}</b></div></div>`;
+  renderGoals();renderMoney();renderChecklist();renderCrimes();renderStocks();renderMkt();renderTravel();
+}
+
+function renderGoals(){
+  const st=stats(),r=rate('total');
+  const statRows=Object.entries(st.s).map(([k,v])=>`<div class="row"><span>${k}${k===st.low?' <span class="pill warn">lowest</span>':''}</span><b>${fmtN(v)}</b></div>${bar(v,Math.max(...Object.values(st.s)))}`).join('');
+  const eta=(cur,goal,rt)=>cur>=goal?'<span class="good">reached</span>':rt>0?`≈ ${Math.ceil((goal-cur)/rt)} days at ${fmtN(rt)}/day`:'needs a few days of history';
+  const ws=[['Manual labor',U.manual_labor,'man',1500],['Endurance',U.endurance,'end',1500],['Intelligence',U.intelligence,'int',5000]];
+  const ed=eduStatus();
+  const cb=U.city_bank||{};
+  $('goalCards').innerHTML=
+  `<div class="card"><h3>Level → ${S.goalLevel} (international travel)</h3><div class="big">${U.level}<span class="mut"> / ${S.goalLevel}</span></div>${bar(U.level,S.goalLevel)}<div class="mut">${U.level>=S.goalLevel?'Unlocked. Start plushie and flower runs.':`${S.goalLevel-U.level} to go`}</div></div>`+
+  `<div class="card"><h3>Battle stats → ${fmtN(S.statGoal)} balanced</h3><div class="big">${fmtN(st.total)}</div>${bar(st.total,S.statGoal)}<div class="mut">${eta(st.total,S.statGoal,r)}</div><div style="margin-top:8px">${statRows}</div></div>`+
+  `<div class="card"><h3>Working stats → City Education Principal</h3>${ws.map(([n,v,f,g])=>`<div class="row"><span>${n}</span><b>${fmtN(v)} / ${fmtN(g)}</b></div>${bar(v,g)}<div class="mut">${eta(v,g,rate(f))}</div>`).join('')}<p class="mut">Later: 50,000 MAN/END for $1M+/day jobs.</p></div>`+
+  `<div class="card"><h3>Education plan</h3>${ed.map(c=>`<div class="row"><span>${esc(c.code)} ${esc(c.name)}</span><b class="${c.st==='done'?'good':c.st==='current'?'warn':'mut'}">${c.st==='current'?tm(U.education_timeleft):c.st}${c.id?'':' (not found)'}</b></div>`).join('')}<p class="mut">After these: Biology → Intravenous Therapy, Sports Science, then Psychology. Add them to the plan in Settings once you know the course codes.</p></div>`+
+  `<div class="card"><h3>NNB</h3><div class="big">${fmtN(U.bars?.nerve?.maximum)}</div><div class="mut">Targets: ${esc(S.nnb)}</div></div>`+
+  `<div class="card"><h3>City Bank → $2B cap</h3><div class="big">${fmt$(cb.amount)}</div>${bar(cb.amount||0,2e9)}<div class="mut">${cb.amount?'Matures in '+tm(cb.time_left):'Nothing invested'} · ${((cb.amount||0)/2e9*100).toFixed(2)}% of cap</div></div>`;
+  drawChart();
+}
+
+function drawChart(){
+  const svg=$('chart');const h=HIST();const ks=Object.keys(h).sort();const w=svg.clientWidth||600,H=180,p=30;
+  if(ks.length<2){svg.innerHTML=`<text x="10" y="90" fill="#93a0a6" font-size="13">Not enough days yet (${ks.length}).</text>`;return}
+  const v=ks.map(k=>h[k].total||0),mn=Math.min(...v),mx=Math.max(...v)||1;
+  const X=i=>p+i*(w-2*p)/(ks.length-1),Y=x=>H-p-(x-mn)/((mx-mn)||1)*(H-2*p);
+  svg.setAttribute('viewBox',`0 0 ${w} ${H}`);
+  svg.innerHTML=`<polyline fill="none" stroke="#8fc93a" stroke-width="2.5" points="${v.map((x,i)=>X(i)+','+Y(x)).join(' ')}"/>`+
+   `<text x="${p}" y="${H-8}" fill="#93a0a6" font-size="12">${ks[0]}</text><text x="${w-p}" y="${H-8}" fill="#93a0a6" font-size="12" text-anchor="end">${ks[ks.length-1]}</text>`+
+   `<text x="${w-p}" y="${Y(v[v.length-1])-8}" fill="#e4e7e4" font-size="13" text-anchor="end">${fmtN(v[v.length-1])}</text>`;
+}
+new ResizeObserver(()=>{if(U)drawChart()}).observe($('chart'));
+
+function renderMoney(){
+  const pts=U.points||0,pp=T?.ptLow;const br=bankRates();const cb=U.city_bank||{};
+  $('moneyCards').innerHTML=
+  `<div class="card"><h3>Net worth</h3><div class="big">${fmt$(U.networth?.total)}</div><div class="row"><span>Cash on hand</span><b class="${U.money_onhand>S.cashMax?'warn':''}">${fmt$(U.money_onhand)}</b></div><div class="row"><span>City Bank</span><b>${fmt$(cb.amount)}</b></div><div class="row"><span>Vault</span><b>${fmt$(U.vault_amount)}</b></div><div class="row"><span>Faction balance</span><b>${fmt$(U.faction?.money)}</b></div></div>`+
+  `<div class="card"><h3>Points</h3><div class="big">${fmtN(pts)}</div><div class="row"><span>Lowest points market price</span><b>${fmt$(pp)}</b></div><div class="row"><span>Value at that price</span><b>${pp?fmt$(pts*pp):'–'}</b></div></div>`+
+  `<div class="card"><h3>City Bank rates now</h3><table><tr><th>Term</th><th class="n">APR</th><th class="n">If rolled, per year</th></tr>${br.map((r,i)=>`<tr><td>${r.k}${i===0?' <span class="pill good">best</span>':''}</td><td class="n">${(r.apr*100).toFixed(2)}%</td><td class="n">${(r.eff*100).toFixed(1)}%</td></tr>`).join('')}</table><p class="mut">Rolling shorter terms compounds faster. The best pick weighs that against the APR. Rates come from Torn and update every 10 min.</p>${cb.amount?`<div class="row"><span>Your investment matures in</span><b>${tm(cb.time_left)}</b></div>`:''}</div>`+
+  (cb.amount&&br.length?`<div class="card"><h3>Daily bank income at today's best rate</h3><div class="big">${fmt$(cb.amount*br[0].apr/365)}</div><div class="mut">At the $2B cap: ${fmt$(2e9*br[0].apr/365)}/day (before Bank merits).</div></div>`:'');
+}
+
+function renderChecklist(){
+  $('tctDate').textContent='· '+tct()+' TCT';
+  const c=LS.get('check',{}),day=c[tct()]||{};
+  $('checklist').innerHTML=checklistItems().map((i,n)=>`<label class="${day[i]?'done':''}"><input type="checkbox" data-i="${n}" ${day[i]?'checked':''}><span>${esc(i)}</span></label>`).join('');
+}
+$('checklist').addEventListener('change',e=>{const i=checklistItems()[e.target.dataset.i];const c=LS.get('check',{});const d=c[tct()]=c[tct()]||{};d[i]=e.target.checked;for(const k of Object.keys(c))if(k<tct())delete c[k];LS.set('check',c);renderChecklist();render()});
+
+function renderCrimes(){
+  $('crimeTbl').innerHTML='<tr><th>Crime</th><th class="n">Now</th><th class="n">Target</th><th>Progress</th></tr>'+CR.map((c,i)=>`<tr><td>${esc(c[0])}</td><td class="n"><input data-i="${i}" data-f="1" type="number" value="${esc(c[1])}" style="width:90px"></td><td class="n"><input data-i="${i}" data-f="2" type="number" value="${esc(c[2])}" style="width:90px"></td><td style="min-width:120px">${bar(+c[1],+c[2])}</td></tr>`).join('');
+}
+$('crimeTbl').addEventListener('change',e=>{const i=e.target.dataset.i,f=e.target.dataset.f;if(i==null)return;CR[i][f]=+e.target.value;LS.set('crimes',CR);renderCrimes();render()});
+
+/* ---------- market ---------- */
+function nameToId(n){if(!ITEMS)return null;n=n.toLowerCase();const e=Object.entries(ITEMS.m).find(([,v])=>v[0].toLowerCase()===n);return e?e[0]:null}
+async function scanMarket(){
+  if(!key){$('scanStatus').textContent='Add your API key first.';return}
+  try{await refreshItems()}catch(e){$('scanStatus').textContent=e.message;return}
+  const names=S.watch.split('\n').map(s=>s.trim()).filter(Boolean);const out=[];
+  for(let i=0;i<names.length;i++){
+    const id=nameToId(names[i]);$('scanStatus').textContent=`Scanning ${i+1}/${names.length}…`;
+    if(!id){out.push({name:names[i],missing:true});continue}
+    try{
+      const d=await api(`https://api.torn.com/v2/market/${id}/itemmarket`);
+      const L=(d.itemmarket?.listings||d.listings||[]).slice().sort((a,b)=>a.price-b.price);
+      const mv=ITEMS.m[id][1];const low=L[0]?.price;const net=mv*(1-S.fee/100);
+      const pct=low?(net-low)/low*100:0;
+      out.push({id,name:ITEMS.m[id][0],mv,low,qty:L[0]?.amount,second:L[1]?.price,profit:low?net-low:null,pct,deal:low&&pct>=S.deal});
+    }catch(e){out.push({id,name:names[i],err:e.message})}
+    await new Promise(r=>setTimeout(r,800));
+  }
+  MKT=out;LS.set('mkt',MKT);$('scanStatus').textContent='Last scan '+new Date().toLocaleTimeString();renderMkt();render();checkAlerts();
+}
+function renderMkt(){
+  $('mktTbl').innerHTML='<tr><th>Item</th><th class="n">Cheapest</th><th class="n">Qty</th><th class="n">2nd cheapest</th><th class="n">Market value</th><th class="n">Profit each after fee</th><th class="n">%</th></tr>'+
+  MKT.map(m=>m.missing?`<tr><td>${esc(m.name)}</td><td colspan="6" class="mut">Name not found in Torn's item list. Check the spelling.</td></tr>`:m.err?`<tr><td>${esc(m.name)}</td><td colspan="6" class="bad">${esc(m.err)}</td></tr>`:
+  `<tr><td>${esc(m.name)}${m.deal?' <span class="pill good">deal</span>':''}</td><td class="n">${fmt$(m.low)}</td><td class="n">${fmtN(m.qty)}</td><td class="n">${fmt$(m.second)}</td><td class="n">${fmt$(m.mv)}</td><td class="n ${m.profit>0?'good':'bad'}">${fmt$(m.profit)}</td><td class="n">${m.low?m.pct.toFixed(1)+'%':'–'}</td></tr>`).join('');
+}
+$('scanBtn').addEventListener('click',scanMarket);
+
+/* ---------- stocks ---------- */
+function renderStocks(){
+  if(!T||!T.stk){$('stkTbl').innerHTML='<tr><td class="mut">Loads after the first refresh.</td></tr>';return}
+  const vals=LS.get('stkVals',{});const own=U?.stocks||{};
+  const rows=Object.entries(T.stk).map(([id,s])=>{const req=s.ben.requirement||0,cost=req*s.price,fr=s.ben.frequency||0,v=+vals[id]||0;const owned=own[id]?.total_shares||0;
+    const roi=v&&fr&&cost?v*(365/fr)/cost*100:null;return {id,s,req,cost,fr,v,owned,roi,pay:roi?cost/(v/fr):null}}).sort((a,b)=>(b.roi??-1)-(a.roi??-1));
+  $('stkTbl').innerHTML='<tr><th>Stock</th><th>Benefit</th><th class="n">Every</th><th class="n">Block cost</th><th class="n">You own</th><th class="n">Payout $</th><th class="n">ROI/yr</th><th class="n">Payback</th></tr>'+
+  rows.map(r=>`<tr><td>${esc(r.s.acr)}</td><td style="white-space:normal;min-width:200px">${esc(r.s.ben.description||'–')}</td><td class="n">${r.fr?r.fr+'d':'passive'}</td><td class="n">${fmt$(r.cost)}</td><td class="n ${r.owned>=r.req&&r.req?'good':''}">${fmtN(r.owned)}</td><td class="n"><input data-s="${r.id}" type="number" value="${r.v||''}" style="width:120px"></td><td class="n">${r.roi!=null?r.roi.toFixed(1)+'%':'–'}</td><td class="n">${r.pay?Math.round(r.pay)+'d':'–'}</td></tr>`).join('');
+}
+$('stkTbl').addEventListener('change',e=>{const id=e.target.dataset.s;if(!id)return;const v=LS.get('stkVals',{});v[id]=+e.target.value;LS.set('stkVals',v);renderStocks()});
+
+/* ---------- travel ---------- */
+const FLY={mex:['Mexico',26],cay:['Cayman Islands',35],can:['Canada',41],haw:['Hawaii',134],uni:['United Kingdom',159],arg:['Argentina',167],swi:['Switzerland',175],jap:['Japan',225],chi:['China',242],uae:['UAE',271],sou:['South Africa',297]};
+async function loadForeign(){
+  $('travelStatus').textContent='Loading…';
+  try{if(key)await refreshItems();const r=await fetch('https://yata.yt/api/v1/travel/export/');FOREIGN=await r.json();FOREIGN._t=Date.now();$('travelStatus').textContent='Loaded '+new Date().toLocaleTimeString();renderTravel()}
+  catch(e){$('travelStatus').textContent='Could not load YATA data from this browser ('+e.message+'). Try again later or check yata.yt.'}
+}
+function renderTravel(){
+  if(!FOREIGN||!FOREIGN.stocks){$('trvTbl').innerHTML='';return}
+  if(!ITEMS){$('trvTbl').innerHTML='<tr><td class="mut">Needs your API key to get market values.</td></tr>';return}
+  const out=[];
+  for(const [c,o] of Object.entries(FOREIGN.stocks)){const f=FLY[c];if(!f)continue;const mins=f[1]*S.speed*2;
+    for(const it of o.stocks||[]){const mv=ITEMS.m[it.id]?.[1];if(!mv||!it.quantity)continue;const each=mv*(1-S.fee/100)-it.cost;const trip=each*S.capacity;
+      out.push({c:f[0],name:it.name,cost:it.cost,mv,qty:it.quantity,each,trip,hr:trip/(mins/60),mins,age:o.update})}}
+  out.sort((a,b)=>b.hr-a.hr);
+  $('trvTbl').innerHTML='<tr><th>Country</th><th>Item</th><th class="n">Buy</th><th class="n">Value</th><th class="n">In stock</th><th class="n">Profit/trip</th><th class="n">Round trip</th><th class="n">Per hour</th><th class="n">Data age</th></tr>'+
+  out.slice(0,25).map(r=>`<tr><td>${esc(r.c)}</td><td>${esc(r.name)}</td><td class="n">${fmt$(r.cost)}</td><td class="n">${fmt$(r.mv)}</td><td class="n">${fmtN(r.qty)}</td><td class="n ${r.trip>0?'good':'bad'}">${fmt$(r.trip)}</td><td class="n">${Math.round(r.mins)}m</td><td class="n"><b>${fmt$(r.hr)}</b></td><td class="n">${r.age?fmtT(Date.now()/1000-r.age):'–'}</td></tr>`).join('');
+}
+$('travelBtn').addEventListener('click',loadForeign);
+
+/* ---------- settings ---------- */
+function loadForm(){
+  $('key').value=key;$('remember').checked=!!LS.get('key','');
+  for(const k of ['poll','cashMax','capacity','speed','fee','deal','goalLevel','statGoal','nnb','watch','edu'])$('s_'+k).value=S[k];
+  $('s_xanax').checked=!!S.xanax;$('s_autoscan').checked=!!S.autoscan;
+}
+$('saveBtn').addEventListener('click',()=>{
+  key=$('key').value.trim();
+  if($('remember').checked)LS.set('key',key);else{try{localStorage.removeItem('tgd_key');sessionStorage.setItem('tgd_key',key)}catch(e){}}
+  for(const k of ['poll','cashMax','capacity','speed','fee','deal','goalLevel','statGoal'])S[k]=+$('s_'+k).value||DEF[k];
+  for(const k of ['nnb','watch','edu'])S[k]=$('s_'+k).value;
+  S.xanax=$('s_xanax').checked;S.autoscan=$('s_autoscan').checked;
+  LS.set('settings',S);$('saveMsg').textContent='Saved.';startPoll();refreshAll(true);
+});
+$('refresh').addEventListener('click',()=>refreshAll(true));
+$('notifBtn').addEventListener('click',async()=>{
+  try{actx=actx||new AudioContext()}catch(e){}
+  if('Notification' in window){try{const p=await Notification.requestPermission();$('notifBtn').textContent=p==='granted'?'Alerts on':'In-page alerts only'}catch(e){$('notifBtn').textContent='In-page alerts only'}}
+  else $('notifBtn').textContent='In-page alerts only';
+  notify('Alerts are on','You will get a sound and a popup when something needs you.');
+});
+
+/* ---------- timers ---------- */
+setInterval(()=>{document.querySelectorAll('.tm').forEach(e=>e.textContent=fmtT((+e.dataset.end-Date.now())/1000))},1000);
+setInterval(()=>{if(U){checkAlerts();$('recs').innerHTML=recs().map(r=>`<div class="rec p${r.p}"><div><b>${esc(r.t)}</b><span class="mut">${esc(r.d)}</span></div></div>`).join('')}},15000);
+setInterval(()=>{if(S.autoscan&&key)scanMarket()},10*60000);
+
+fetch('data/history.json').then(r=>r.ok?r.json():{}).then(h=>{REMOTE=h||{};if(U)renderGoals()}).catch(()=>{});
+loadForm();tab(LS.get('tab','now'));renderMkt();render();
+if(key){refreshAll(true);startPoll()}else{setStatus('Add your API key in Settings','warn');tab('settings')}
+}
+</script>
+</body>
+</html>

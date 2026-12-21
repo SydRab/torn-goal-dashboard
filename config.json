@@ -1,0 +1,9 @@
+{
+  "using_xanax": false,
+  "cash_max": 200000,
+  "fee_pct": 5,
+  "deal_pct": 8,
+  "market_every_min": 30,
+  "watchlist": ["Xanax", "Ecstasy", "Lollipop", "Box of Chocolates", "Bag of Bon Bons", "Energy Drink",
+                "Camel Plushie", "Panda Plushie", "Lion Plushie", "Dahlia", "Orchid", "Ceibo Flower", "Edelweiss"]
+}
