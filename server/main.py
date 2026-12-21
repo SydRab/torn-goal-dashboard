@@ -1,0 +1,507 @@
+"""Torn goal dashboard server (Cloud Run).
+
+- /api/*        password-protected API for the dashboard (live Torn data, BigQuery history, market, travel, config)
+- /tasks/track  called every 5 min by Cloud Scheduler: snapshot -> BigQuery, Telegram alerts, market scan
+
+Read-only: it only reads the official Torn API and never takes actions in the game.
+The Torn API key lives in Secret Manager and never reaches the browser.
+"""
+import datetime
+import hmac
+import json
+import os
+import time
+import urllib.parse
+import urllib.request
+
+from flask import Flask, jsonify, request
+from google.cloud import bigquery, storage
+
+PROJECT = os.environ.get("PROJECT", "")
+BUCKET = os.environ.get("BUCKET", "")
+DATASET = os.environ.get("DATASET", "torn")
+ORIGINS = {o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "https://sydrab.github.io,null").split(",") if o.strip()}
+
+
+def secret(name):
+    v = os.environ.get(name, "").strip()
+    return "" if v.lower() in ("", "-", "none", "skip") else v
+
+
+TORN_KEY = secret("TORN_API_KEY")
+PASSWORD = secret("DASHBOARD_PASSWORD")
+TASK_TOKEN = secret("TASK_TOKEN")
+TG_TOKEN = secret("TELEGRAM_BOT_TOKEN")
+TG_CHAT = secret("TELEGRAM_CHAT_ID")
+
+DEFAULT_CFG = {
+    "using_xanax": False,
+    "cash_max": 200000,
+    "fee_pct": 5,
+    "deal_pct": 8,
+    "market_every_min": 30,
+    "watchlist": ["Xanax", "Ecstasy", "Lollipop", "Box of Chocolates", "Bag of Bon Bons", "Energy Drink",
+                  "Camel Plushie", "Panda Plushie", "Lion Plushie", "Dahlia", "Orchid", "Ceibo Flower", "Edelweiss"],
+}
+USER_URL = ("https://api.torn.com/user/?selections=profile,bars,cooldowns,travel,money,battlestats,"
+            "workstats,education,networth,refills,stocks")
+FLY = {"mex": ["Mexico", 26], "cay": ["Cayman Islands", 35], "can": ["Canada", 41], "haw": ["Hawaii", 134],
+       "uni": ["United Kingdom", 159], "arg": ["Argentina", 167], "swi": ["Switzerland", 175], "jap": ["Japan", 225],
+       "chi": ["China", 242], "uae": ["UAE", 271], "sou": ["South Africa", 297]}
+
+app = Flask(__name__)
+_clients = {}
+_cache = {}
+_fails = {}
+
+
+# ---------------------------------------------------------------- helpers
+def bq():
+    if "bq" not in _clients:
+        _clients["bq"] = bigquery.Client(project=PROJECT)
+    return _clients["bq"]
+
+
+def bucket():
+    if "gcs" not in _clients:
+        _clients["gcs"] = storage.Client(project=PROJECT)
+    return _clients["gcs"].bucket(BUCKET)
+
+
+def gcs_get(name, default):
+    try:
+        return json.loads(bucket().blob(name).download_as_text())
+    except Exception:
+        return default
+
+
+def gcs_put(name, data):
+    bucket().blob(name).upload_from_string(json.dumps(data), content_type="application/json")
+
+
+def cached(key, ttl, fn):
+    hit = _cache.get(key)
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    val = fn()
+    _cache[key] = (time.time(), val)
+    return val
+
+
+def torn(url):
+    sep = "&" if "?" in url else "?"
+    full = f"{url}{sep}key={urllib.parse.quote(TORN_KEY)}&comment=goaldash"
+    with urllib.request.urlopen(full, timeout=25) as r:
+        d = json.load(r)
+    if "error" in d:
+        raise RuntimeError(f"Torn API error {d['error']['code']}: {d['error']['error']}")
+    return d
+
+
+def now_iso(t=None):
+    return datetime.datetime.fromtimestamp(t or time.time(), datetime.timezone.utc).isoformat()
+
+
+def to_int(x):
+    try:
+        return None if x is None else int(round(float(x)))
+    except (TypeError, ValueError):
+        return None
+
+
+def to_float(x):
+    try:
+        return None if x is None else float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def money(n):
+    return f"${n:,.0f}"
+
+
+def get_cfg():
+    return {**DEFAULT_CFG, **gcs_get("config.json", {})}
+
+
+def telegram(text):
+    print("ALERT:", text)
+    if not (TG_TOKEN and TG_CHAT):
+        return
+    body = urllib.parse.urlencode({"chat_id": TG_CHAT, "text": text}).encode()
+    try:
+        urllib.request.urlopen(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", body, timeout=15)
+    except Exception as e:
+        print("Telegram send failed:", type(e).__name__)
+
+
+def bq_load(table, rows):
+    if not rows:
+        return
+    cfg = bigquery.LoadJobConfig(write_disposition="WRITE_APPEND")
+    bq().load_table_from_json(rows, f"{PROJECT}.{DATASET}.{table}", job_config=cfg).result()
+
+
+def bq_query(sql, params=()):
+    cfg = bigquery.QueryJobConfig(query_parameters=list(params))
+    return [dict(r) for r in bq().query(sql, job_config=cfg).result()]
+
+
+# ---------------------------------------------------------------- Torn data
+def torn_static():
+    d = torn("https://api.torn.com/torn/?selections=bank,stocks,education")
+    pt_low = None
+    try:
+        pm = torn("https://api.torn.com/market/?selections=pointsmarket").get("pointsmarket", {})
+        costs = [o.get("cost") for o in pm.values() if o.get("cost")]
+        pt_low = min(costs) if costs else None
+    except Exception as e:
+        print("pointsmarket:", e)
+    edu = {i: {"name": c.get("name"), "code": c.get("code", ""), "dur": c.get("duration")} for i, c in (d.get("education") or {}).items()}
+    stk = {i: {"name": s.get("name"), "acr": s.get("acronym"), "price": s.get("current_price"), "ben": s.get("benefit") or {}}
+           for i, s in (d.get("stocks") or {}).items()}
+    return {"bank": d.get("bank") or {}, "edu": edu, "stk": stk, "ptLow": pt_low, "_t": int(time.time() * 1000)}
+
+
+def items():
+    def load():
+        d = torn("https://api.torn.com/torn/?selections=items")
+        return {i: [v.get("name"), v.get("market_value") or 0] for i, v in d.get("items", {}).items()}
+    return cached("items", 86400, load)
+
+
+def user_data(max_age=20):
+    return cached("user", max_age, lambda: torn(USER_URL))
+
+
+def scan_market(cfg):
+    cat = items()
+    by_name = {v[0].lower(): k for k, v in cat.items() if v[0]}
+    fee = cfg["fee_pct"] / 100
+    rows = []
+    for name in cfg["watchlist"]:
+        iid = by_name.get(str(name).lower())
+        if not iid:
+            continue
+        try:
+            d = torn(f"https://api.torn.com/v2/market/{iid}/itemmarket")
+        except Exception as e:
+            print("market", name, e)
+            continue
+        listings = (d.get("itemmarket") or {}).get("listings") or d.get("listings") or []
+        listings = sorted(listings, key=lambda x: x.get("price") or 0)
+        mv = cat[iid][1]
+        low = listings[0].get("price") if listings else None
+        pct = ((mv * (1 - fee) - low) / low * 100) if low else None
+        rows.append({"ts": now_iso(), "item_id": int(iid), "item": cat[iid][0], "lowest": to_int(low),
+                     "lowest_qty": to_int(listings[0].get("amount")) if listings else None,
+                     "market_value": to_int(mv), "profit_pct": to_float(pct)})
+        time.sleep(0.6)
+    return rows
+
+
+def snapshot_row(u):
+    b = u.get("bars", {})
+    return {
+        "ts": now_iso(), "level": to_int(u.get("level")),
+        "strength": to_float(u.get("strength")), "defense": to_float(u.get("defense")),
+        "speed": to_float(u.get("speed")), "dexterity": to_float(u.get("dexterity")), "total": to_float(u.get("total")),
+        "manual_labor": to_int(u.get("manual_labor")), "intelligence": to_int(u.get("intelligence")),
+        "endurance": to_int(u.get("endurance")),
+        "energy": to_int(b.get("energy", {}).get("current")), "nerve": to_int(b.get("nerve", {}).get("current")),
+        "nerve_max": to_int(b.get("nerve", {}).get("maximum")), "happy": to_int(b.get("happy", {}).get("current")),
+        "cash": to_int(u.get("money_onhand")), "points": to_int(u.get("points")),
+        "bank": to_int((u.get("city_bank") or {}).get("amount")), "vault": to_int(u.get("vault_amount")),
+        "networth": to_int((u.get("networth") or {}).get("total")),
+    }
+
+
+def flags(u, cfg):
+    b, cd, tr = u.get("bars", {}), u.get("cooldowns", {}), u.get("travel", {})
+    cb = u.get("city_bank") or {}
+    f = {}
+    if "energy" in b:
+        f["energy"] = b["energy"]["current"] >= b["energy"]["maximum"]
+    if "nerve" in b:
+        f["nerve"] = b["nerve"]["current"] >= b["nerve"]["maximum"]
+    if "happy" in b:
+        f["happy"] = b["happy"]["current"] > b["happy"]["maximum"]
+    f["booster"] = cd.get("booster", 0) == 0
+    if cfg.get("using_xanax"):
+        f["drug"] = cd.get("drug", 0) == 0
+    f["edu"] = u.get("education_timeleft") == 0 and not u.get("education_current")
+    f["landed"] = tr.get("time_left", 0) == 0
+    f["bank"] = (not cb.get("amount")) or cb.get("time_left", 0) == 0
+    f["cash"] = (u.get("money_onhand") or 0) > cfg["cash_max"]
+    return f
+
+
+MESSAGES = {
+    "energy": "Energy is full. Time to train.",
+    "nerve": "Nerve is full. Time for crimes.",
+    "happy": "Happy is over max. Train before the next quarter-hour tick.",
+    "booster": "Booster cooldown is clear.",
+    "drug": "Drug cooldown is clear.",
+    "edu": "No course running. Enroll in the next one.",
+    "landed": "Your flight has landed.",
+    "bank": "City Bank investment is free. Reinvest.",
+    "cash": "Cash on hand can be mugged. Move it to the faction vault.",
+}
+
+
+# ---------------------------------------------------------------- web plumbing
+@app.after_request
+def cors(resp):
+    origin = request.headers.get("Origin", "")
+    if origin in ORIGINS:
+        resp.headers["Access-Control-Allow-Origin"] = origin
+        resp.headers["Vary"] = "Origin"
+        resp.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        resp.headers["Access-Control-Max-Age"] = "3600"
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+def authed():
+    ip = (request.headers.get("X-Forwarded-For") or request.remote_addr or "").split(",")[0].strip()
+    count, last = _fails.get(ip, (0, 0))
+    if count >= 10 and time.time() - last < 900:
+        return False
+    auth = request.headers.get("Authorization", "")
+    token = auth[7:] if auth.startswith("Bearer ") else ""
+    ok = bool(PASSWORD) and hmac.compare_digest(token.encode(), PASSWORD.encode())
+    if ok:
+        _fails.pop(ip, None)
+    else:
+        _fails[ip] = (count + 1, time.time())
+        time.sleep(1)
+    return ok
+
+
+def guard():
+    if request.method == "OPTIONS":
+        return ("", 204)
+    if not authed():
+        return jsonify(error="Wrong or missing password"), 401
+    return None
+
+
+def fail(e):
+    print("error:", e)
+    return jsonify(error=str(e)), 502
+
+
+@app.get("/")
+def health():
+    return jsonify(ok=True, service="torn-goal-dashboard")
+
+
+@app.route("/api/live", methods=["GET", "OPTIONS"])
+def api_live():
+    g = guard()
+    if g:
+        return g
+    try:
+        u = user_data()
+        t = cached("static", 600, torn_static)
+        return jsonify(user=u, torn=t, fetched=int(_cache["user"][0] * 1000))
+    except Exception as e:
+        return fail(e)
+
+
+@app.route("/api/history", methods=["GET", "OPTIONS"])
+def api_history():
+    g = guard()
+    if g:
+        return g
+    days = max(1, min(730, int(request.args.get("days", 180))))
+
+    def load():
+        rows = bq_query(f"""
+            SELECT FORMAT_DATE('%Y-%m-%d', DATE(ts)) AS d, total, strength, defense, speed, dexterity,
+                   manual_labor, intelligence, endurance, level, networth, nerve_max, bank
+            FROM `{PROJECT}.{DATASET}.snapshots`
+            WHERE ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @days DAY)
+            QUALIFY ROW_NUMBER() OVER (PARTITION BY DATE(ts) ORDER BY ts DESC) = 1
+            ORDER BY d""", [bigquery.ScalarQueryParameter("days", "INT64", days)])
+        return {r["d"]: {"total": r["total"], "str": r["strength"], "def": r["defense"], "spd": r["speed"],
+                         "dex": r["dexterity"], "man": r["manual_labor"], "int": r["intelligence"],
+                         "end": r["endurance"], "lvl": r["level"], "nw": r["networth"], "nnb": r["nerve_max"],
+                         "bank": r["bank"]} for r in rows}
+    try:
+        return jsonify(history=cached(f"hist{days}", 300, load))
+    except Exception as e:
+        return fail(e)
+
+
+def market_view(cfg):
+    rows = bq_query(f"""
+        WITH r AS (SELECT * FROM `{PROJECT}.{DATASET}.market_prices`
+                   WHERE ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY) AND lowest IS NOT NULL)
+        SELECT item_id, ANY_VALUE(item) AS item,
+               ARRAY_AGG(STRUCT(ts, lowest, lowest_qty, market_value) ORDER BY ts DESC LIMIT 1)[OFFSET(0)] AS last,
+               APPROX_QUANTILES(lowest, 2)[OFFSET(1)] AS med7, MIN(lowest) AS min7, COUNT(*) AS n
+        FROM r GROUP BY item_id""")
+    fee = cfg["fee_pct"] / 100
+    wanted = [str(w).lower() for w in cfg["watchlist"]]
+    out = []
+    for r in rows:
+        last = r["last"]
+        low, mv = last["lowest"], last["market_value"] or 0
+        profit = mv * (1 - fee) - low if low else None
+        pct = profit / low * 100 if low else None
+        out.append({"id": r["item_id"], "name": r["item"], "low": low, "qty": last["lowest_qty"], "mv": mv,
+                    "med7": r["med7"], "min7": r["min7"], "n": r["n"], "ts": last["ts"].isoformat(),
+                    "profit": profit, "pct": pct, "deal": pct is not None and pct >= cfg["deal_pct"],
+                    "watched": str(r["item"]).lower() in wanted})
+    out.sort(key=lambda x: -(x["pct"] if x["pct"] is not None else -999))
+    return out
+
+
+@app.route("/api/market", methods=["GET", "OPTIONS"])
+def api_market():
+    g = guard()
+    if g:
+        return g
+    try:
+        return jsonify(market=market_view(get_cfg()))
+    except Exception as e:
+        return fail(e)
+
+
+@app.route("/api/scan", methods=["POST", "OPTIONS"])
+def api_scan():
+    g = guard()
+    if g:
+        return g
+    try:
+        cfg = get_cfg()
+        bq_load("market_prices", scan_market(cfg))
+        return jsonify(market=market_view(cfg))
+    except Exception as e:
+        return fail(e)
+
+
+@app.route("/api/travel", methods=["GET", "OPTIONS"])
+def api_travel():
+    g = guard()
+    if g:
+        return g
+    try:
+        cap = float(request.args.get("capacity", 14))
+        speed = float(request.args.get("speed", 1))
+        fee = get_cfg()["fee_pct"] / 100
+
+        def yata():
+            req = urllib.request.Request("https://yata.yt/api/v1/travel/export/", headers={"User-Agent": "torn-goal-dashboard"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.load(r)
+        foreign = cached("yata", 300, yata)
+        cat = items()
+        out = []
+        for code, o in (foreign.get("stocks") or {}).items():
+            if code not in FLY:
+                continue
+            mins = FLY[code][1] * speed * 2
+            for it in o.get("stocks") or []:
+                mv = (cat.get(str(it.get("id"))) or [None, 0])[1]
+                if not mv or not it.get("quantity"):
+                    continue
+                each = mv * (1 - fee) - it["cost"]
+                trip = each * cap
+                out.append({"country": FLY[code][0], "name": it.get("name"), "cost": it["cost"], "mv": mv,
+                            "qty": it["quantity"], "trip": trip, "mins": mins, "hr": trip / (mins / 60),
+                            "age": time.time() - o["update"] if o.get("update") else None})
+        out.sort(key=lambda x: -x["hr"])
+        return jsonify(travel=out[:40])
+    except Exception as e:
+        return fail(e)
+
+
+@app.route("/api/config", methods=["GET", "POST", "OPTIONS"])
+def api_config():
+    g = guard()
+    if g:
+        return g
+    if request.method == "GET":
+        return jsonify(config=get_cfg())
+    body = request.get_json(silent=True) or {}
+    cfg = get_cfg()
+    for k in ("cash_max", "fee_pct", "deal_pct", "market_every_min"):
+        if k in body:
+            try:
+                cfg[k] = max(0.0, float(body[k]))
+            except (TypeError, ValueError):
+                pass
+    cfg["market_every_min"] = max(10, cfg["market_every_min"])
+    if "using_xanax" in body:
+        cfg["using_xanax"] = bool(body["using_xanax"])
+    if isinstance(body.get("watchlist"), list):
+        cfg["watchlist"] = [str(x).strip()[:60] for x in body["watchlist"] if str(x).strip()][:40]
+    gcs_put("config.json", cfg)
+    return jsonify(config=cfg)
+
+
+@app.post("/tasks/track")
+def task_track():
+    token = request.headers.get("X-Task-Token", "")
+    if not TASK_TOKEN or not hmac.compare_digest(token.encode(), TASK_TOKEN.encode()):
+        return jsonify(error="forbidden"), 403
+    now = time.time()
+    cfg = get_cfg()
+    state = gcs_get("state.json", {})
+    before = json.dumps(state, sort_keys=True)
+    try:
+        u = torn(USER_URL)
+    except Exception as e:
+        return fail(e)
+    _cache["user"] = (now, u)
+
+    f = flags(u, cfg)
+    prev = state.get("flags")
+    sent = 0
+    if prev is not None:
+        for k, v in f.items():
+            if v and not prev.get(k):
+                extra = ""
+                if k == "landed":
+                    extra = f" ({u.get('travel', {}).get('destination', '')})"
+                elif k == "cash":
+                    extra = f" {money(u.get('money_onhand', 0))} on hand."
+                telegram(MESSAGES[k] + extra)
+                sent += 1
+    state["flags"] = f
+
+    errors = []
+    try:
+        bq_load("snapshots", [snapshot_row(u)])
+    except Exception as e:
+        errors.append(f"snapshot: {e}")
+
+    rows = []
+    if now - state.get("last_market", 0) >= cfg["market_every_min"] * 60:
+        state["last_market"] = now
+        try:
+            rows = scan_market(cfg)
+            bq_load("market_prices", rows)
+        except Exception as e:
+            errors.append(f"market: {e}")
+        seen = state.setdefault("deals", {})
+        fee = cfg["fee_pct"] / 100
+        for r in rows:
+            if r["profit_pct"] is not None and r["profit_pct"] >= cfg["deal_pct"] and now - seen.get(str(r["item_id"]), 0) > 6 * 3600:
+                telegram(f"Market deal: {r['item']} at {money(r['lowest'])} (x{r['lowest_qty']}), value "
+                         f"{money(r['market_value'])}, about +{r['profit_pct']:.0f}% after {cfg['fee_pct']:g}% fee.")
+                seen[str(r["item_id"])] = now
+                sent += 1
+
+    if json.dumps(state, sort_keys=True) != before:
+        gcs_put("state.json", state)
+    if errors:
+        print("track errors:", errors)
+    return jsonify(ok=not errors, alerts=sent, market_rows=len(rows), errors=errors)
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
