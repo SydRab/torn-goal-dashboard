@@ -12,6 +12,7 @@ import json
 import os
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -49,6 +50,8 @@ USER_URL = ("https://api.torn.com/user/?selections=profile,bars,cooldowns,travel
 FLY = {"mex": ["Mexico", 26], "cay": ["Cayman Islands", 35], "can": ["Canada", 41], "haw": ["Hawaii", 134],
        "uni": ["United Kingdom", 159], "arg": ["Argentina", 167], "swi": ["Switzerland", 175], "jap": ["Japan", 225],
        "chi": ["China", 242], "uae": ["UAE", 271], "sou": ["South Africa", 297]}
+
+UA = "Mozilla/5.0 (compatible; torn-goal-dashboard/1.0; +https://github.com/SydRab/torn-goal-dashboard)"
 
 app = Flask(__name__)
 _clients = {}
@@ -92,8 +95,12 @@ def cached(key, ttl, fn):
 def torn(url):
     sep = "&" if "?" in url else "?"
     full = f"{url}{sep}key={urllib.parse.quote(TORN_KEY)}&comment=goaldash"
-    with urllib.request.urlopen(full, timeout=25) as r:
-        d = json.load(r)
+    req = urllib.request.Request(full, headers={"User-Agent": UA, "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            d = json.load(r)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Torn API refused the request (HTTP {e.code}). If this keeps happening, Torn may be blocking Google Cloud servers.") from None
     if "error" in d:
         raise RuntimeError(f"Torn API error {d['error']['code']}: {d['error']['error']}")
     return d
@@ -131,7 +138,7 @@ def telegram(text):
         return
     body = urllib.parse.urlencode({"chat_id": TG_CHAT, "text": text}).encode()
     try:
-        urllib.request.urlopen(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", body, timeout=15)
+        urllib.request.urlopen(urllib.request.Request(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", body, headers={"User-Agent": UA}), timeout=15)
     except Exception as e:
         print("Telegram send failed:", type(e).__name__)
 
@@ -395,7 +402,7 @@ def api_travel():
         fee = get_cfg()["fee_pct"] / 100
 
         def yata():
-            req = urllib.request.Request("https://yata.yt/api/v1/travel/export/", headers={"User-Agent": "torn-goal-dashboard"})
+            req = urllib.request.Request("https://yata.yt/api/v1/travel/export/", headers={"User-Agent": UA})
             with urllib.request.urlopen(req, timeout=20) as r:
                 return json.load(r)
         foreign = cached("yata", 300, yata)
