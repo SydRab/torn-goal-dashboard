@@ -10,6 +10,7 @@ import datetime
 import hmac
 import json
 import os
+import re
 import time
 import urllib.parse
 import urllib.request
@@ -20,7 +21,7 @@ from google.cloud import bigquery, storage
 PROJECT = os.environ.get("PROJECT", "")
 BUCKET = os.environ.get("BUCKET", "")
 DATASET = os.environ.get("DATASET", "torn")
-ORIGINS = {o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "https://sydrab.github.io,null").split(",") if o.strip()}
+ORIGINS = {o.strip() for o in re.split(r"[;,]", os.environ.get("ALLOWED_ORIGINS", "https://sydrab.github.io;null")) if o.strip()}
 
 
 def secret(name):

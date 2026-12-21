@@ -11,7 +11,7 @@ SERVICE="torn-dash"
 SA_NAME="torn-dash"
 SA="${SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
 BUCKET="${PROJECT}-state"
-ORIGINS="https://sydrab.github.io,null"
+ORIGINS="https://sydrab.github.io;null"
 
 say() { printf '\n\033[1;32m==> %s\033[0m\n' "$*"; }
 
