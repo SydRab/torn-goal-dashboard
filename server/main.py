@@ -178,8 +178,16 @@ def items():
     return cached("items", 86400, load)
 
 
+def fetch_user():
+    u = torn(USER_URL)
+    # Torn returns the "bars" selection as top-level energy/nerve/happy/life/chain keys
+    if not u.get("bars"):
+        u["bars"] = {k: u[k] for k in ("energy", "nerve", "happy", "life", "chain") if isinstance(u.get(k), dict)}
+    return u
+
+
 def user_data(max_age=20):
-    return cached("user", max_age, lambda: torn(USER_URL))
+    return cached("user", max_age, fetch_user)
 
 
 def scan_market(cfg):
@@ -461,7 +469,7 @@ def task_track():
     state = gcs_get("state.json", {})
     before = json.dumps(state, sort_keys=True)
     try:
-        u = torn(USER_URL)
+        u = fetch_user()
     except Exception as e:
         return fail(e)
     _cache["user"] = (now, u)
