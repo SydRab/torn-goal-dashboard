@@ -226,6 +226,7 @@ def snapshot_row(u):
         "endurance": to_int(u.get("endurance")),
         "energy": to_int(b.get("energy", {}).get("current")), "nerve": to_int(b.get("nerve", {}).get("current")),
         "nerve_max": to_int(b.get("nerve", {}).get("maximum")), "happy": to_int(b.get("happy", {}).get("current")),
+        "energy_max": to_int(b.get("energy", {}).get("maximum")), "happy_max": to_int(b.get("happy", {}).get("maximum")),
         "cash": to_int(u.get("money_onhand")), "points": to_int(u.get("points")),
         "bank": to_int((u.get("city_bank") or {}).get("amount")), "vault": to_int(u.get("vault_amount")),
         "networth": to_int((u.get("networth") or {}).get("total")),
@@ -338,6 +339,89 @@ def sync_log(state, budget_s=50):
         st["error_until"] = time.time() + 30 * 60
         print("log sync:", e)
     return loaded
+
+
+def sync_item_values(state):
+    """Once a day: market value of every Torn item -> item_values (used to price crime drops and trades)."""
+    day = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    if state.get("iv_day") == day:
+        return 0
+    d = torn("https://api.torn.com/torn/?selections=items").get("items") or {}
+    rows = [{"day": day, "item_id": int(i), "name": v.get("name"), "type": v.get("type"),
+             "market_value": to_int(v.get("market_value"))} for i, v in d.items()]
+    bq_load("item_values", rows)
+    state["iv_day"] = day
+    return len(rows)
+
+
+# ---------------------------------------------------------------- daily insight report (Telegram)
+REPORT_V = 1  # bump to send one report right after a deploy
+T = f"`{PROJECT}.{DATASET}"
+
+
+def build_report():
+    lines = ["Torn daily insights"]
+
+    w = bq_query(f"""SELECT * FROM {T}.wasted_regen` WHERE hours_tracked >= 1
+                     ORDER BY day DESC LIMIT 2""")
+    today = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30))).date()
+    w = [r for r in w if r["day"] < today][:1] or w[:1]
+    if w:
+        r = w[0]
+        label = "Yesterday" if r["day"] < today else "Today so far"
+        lines += ["", f"WASTED REGEN ({label}, {r['hours_tracked']}h tracked)",
+                  f"Energy full {r['energy_full_hours']}h = ~{r['energy_wasted']:.0f} E lost",
+                  f"Nerve full {r['nerve_full_hours']}h = ~{r['nerve_wasted']:.0f} N lost"]
+
+    p = bq_query(f"""SELECT crime, SUM(attempts) attempts, SUM(nerve) nerve, MAX(skill_now) skill,
+                       ROUND(SUM(total_value) / SUM(nerve)) vpn, ROUND(100 * SUM(nerve) / SUM(SUM(nerve)) OVER ()) share
+                     FROM {T}.profit_per_nerve` GROUP BY crime HAVING attempts >= 5 ORDER BY vpn DESC""")
+    if p:
+        lines += ["", "VALUE PER NERVE (14 days, cash + items)"]
+        lines += [f"{r['crime']}: ${r['vpn']:,.0f}/N, {r['share']:.0f}% of your nerve, skill {r['skill']}" for r in p]
+        best, top = p[0], max(p, key=lambda r: r["nerve"])
+        if best["crime"] != top["crime"]:
+            lines.append(f"Most nerve goes to {top['crime']} (${top['vpn']:,.0f}/N); {best['crime']} pays ${best['vpn']:,.0f}/N.")
+
+    k = bq_query(f"""SELECT crime, COUNT(*) n, ROUND(100 * COUNTIF(NOT failed) / COUNT(*)) success, MAX(skill) skill FROM (
+                       SELECT *, ROW_NUMBER() OVER (PARTITION BY crime ORDER BY ts DESC) rn FROM {T}.crime_attempts`
+                       WHERE ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 14 DAY))
+                     WHERE rn <= 30 GROUP BY crime HAVING n >= 10 ORDER BY success DESC""")
+    hints = []
+    for r in k:
+        if r["success"] >= 95:
+            hints.append(f"{r['crime']}: {r['success']:.0f}% over last {r['n']} - mastered, try its harder options")
+        elif r["success"] < 60:
+            hints.append(f"{r['crime']}: {r['success']:.0f}% over last {r['n']} - too hard for now, wasting nerve")
+    if hints:
+        lines += ["", "SKILL HINTS"] + hints
+
+    g = bq_query(f"""SELECT stat, happy_state, SUM(energy) e, ROUND(SUM(gain), 1) gain, ROUND(SUM(gain) / SUM(energy), 3) gpe
+                     FROM {T}.gym_sessions` WHERE ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)
+                     GROUP BY stat, happy_state ORDER BY stat, happy_state""")
+    if g:
+        lines += ["", "GYM (7 days)"]
+        lines += [f"{r['stat']} [{r['happy_state']}]: +{r['gain']} from {r['e']} E ({r['gpe']}/E)" for r in g]
+
+    m = bq_query(f"""SELECT side, COUNT(*) n, ROUND(AVG(pct_vs_value), 1) avg_pct,
+                       SUM(IF(pct_vs_value < -10, (market_value - price_each) * qty, 0)) left_on_table
+                     FROM {T}.market_edge` WHERE ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)
+                       AND pct_vs_value IS NOT NULL GROUP BY side""")
+    if m:
+        lines += ["", "MARKET EDGE (7 days, vs market value)"]
+        for r in m:
+            extra = f", ${r['left_on_table']:,.0f} sold >10% under value" if r["side"] == "sell" and r["left_on_table"] else ""
+            lines.append(f"{r['side']}s: {r['n']}, average {r['avg_pct']:+}%{extra}")
+    return "\n".join(lines)
+
+
+def daily_report(state):
+    day = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")  # new UTC day = 05:30 IST
+    if state.get("report_day") == day and state.get("report_v") == REPORT_V:
+        return False
+    telegram(build_report())
+    state["report_day"], state["report_v"] = day, REPORT_V
+    return True
 
 
 def sync_personalstats(state):
@@ -602,7 +686,15 @@ def task_track():
         sync_personalstats(state)
     except Exception as e:
         errors.append(f"personalstats: {e}")
-    log_rows = sync_log(state, budget_s=50)
+    log_rows = sync_log(state, budget_s=40)
+    try:
+        sync_item_values(state)
+    except Exception as e:
+        errors.append(f"item_values: {e}")
+    try:
+        daily_report(state)
+    except Exception as e:
+        errors.append(f"report: {e}")
 
     if json.dumps(state, sort_keys=True) != before:
         gcs_put("state.json", state)

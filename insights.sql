@@ -1,0 +1,155 @@
+-- Insight layer: views over the raw tables. Re-run this file any time; every statement is idempotent.
+-- Raw tables (log, snapshots, market_prices, item_values) are written by the server. Views hold all the logic,
+-- so changing a definition never needs a redeploy.
+
+ALTER TABLE `torn-tracker-518400.torn.snapshots`
+  ADD COLUMN IF NOT EXISTS energy_max INT64,
+  ADD COLUMN IF NOT EXISTS happy_max INT64;
+
+-- Daily market value of every Torn item (from torn/?selections=items), loaded once a day.
+CREATE TABLE IF NOT EXISTS `torn-tracker-518400.torn.item_values` (
+  day DATE, item_id INT64, name STRING, type STRING, market_value INT64)
+PARTITION BY day;
+
+-- Latest known value per item, with a same-day lookup helper.
+CREATE OR REPLACE VIEW `torn-tracker-518400.torn.item_value_latest` AS
+SELECT item_id, ANY_VALUE(name) name, ARRAY_AGG(market_value ORDER BY day DESC LIMIT 1)[OFFSET(0)] market_value
+FROM `torn-tracker-518400.torn.item_values` WHERE market_value > 0
+GROUP BY item_id;
+
+-- ONE ROW = ONE NERVE-SPENDING CRIME ATTEMPT (log rows with a nerve cost).
+-- Item drops are valued at today's market value; skill = that crime's skill level at the time.
+CREATE OR REPLACE VIEW `torn-tracker-518400.torn.crime_attempts` AS
+WITH a AS (
+  SELECT ts, log_id,
+    JSON_VALUE(data, '$.crime_action') action,
+    CAST(JSON_VALUE(data, '$.nerve') AS INT64) nerve,
+    title LIKE '%fail%' failed,
+    title LIKE '%critical%' critical,
+    IFNULL(CAST(JSON_VALUE(data, '$.money_gained') AS INT64), 0) cash,
+    REGEXP_EXTRACT_ALL(IFNULL(JSON_QUERY(data, '$.items_gained'), ''), r'"\d+":\s*\d+') pairs
+  FROM `torn-tracker-518400.torn.log_clean`
+  WHERE category = 'Crimes' AND JSON_VALUE(data, '$.nerve') IS NOT NULL
+), named AS (
+  SELECT *, CASE
+      WHEN REGEXP_CONTAINS(action, r'DVD') THEN 'bootlegging'
+      WHEN REGEXP_CONTAINS(action, r'^searching') THEN 'search for cash'
+      WHEN REGEXP_CONTAINS(action, r'graffiti') THEN 'graffiti'
+      WHEN REGEXP_CONTAINS(action, r'^shoplifting') THEN 'shoplifting'
+      WHEN REGEXP_CONTAINS(action, r'^pickpocketing') THEN 'pickpocketing'
+      WHEN REGEXP_CONTAINS(action, r'skimmer|card details') THEN 'skimming'
+      WHEN REGEXP_CONTAINS(action, r'password') THEN 'cracking'
+      WHEN REGEXP_CONTAINS(action, r'Cornhole|Find the Lady|audience|Shell|hustl') THEN 'hustling'
+      WHEN REGEXP_CONTAINS(action, r'burglary|casing|scouting|breaking') THEN 'burglary'
+      ELSE action END crime
+  FROM a
+), valued AS (
+  SELECT n.ts, n.log_id, n.crime, n.action, n.nerve, n.failed, n.critical, n.cash,
+    IFNULL(SUM(CAST(REGEXP_EXTRACT(p, r':\s*(\d+)') AS INT64) * v.market_value), 0) item_value,
+    LOGICAL_OR(p IS NOT NULL AND v.market_value IS NULL) has_unpriced_items
+  FROM named n
+  LEFT JOIN UNNEST(n.pairs) p
+  LEFT JOIN `torn-tracker-518400.torn.item_value_latest` v
+    ON v.item_id = CAST(REGEXP_EXTRACT(p, r'"(\d+)"') AS INT64)
+  GROUP BY 1, 2, 3, 4, 5, 6, 7, 8
+), events AS (
+  SELECT ts, crime, NULL skill, log_id, action, nerve, failed, critical, cash, item_value, has_unpriced_items, 1 is_attempt FROM valued
+  UNION ALL
+  SELECT ts, JSON_VALUE(data, '$.crime'), CAST(JSON_VALUE(data, '$.skill_level') AS INT64), NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0
+  FROM `torn-tracker-518400.torn.log_clean` WHERE title LIKE 'Crime skill level%'
+)
+SELECT ts, log_id, crime, action, nerve, failed, critical, cash, item_value, cash + item_value total_value, has_unpriced_items,
+  IFNULL(LAST_VALUE(skill IGNORE NULLS) OVER (PARTITION BY crime ORDER BY ts, is_attempt ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 1) skill
+FROM events WHERE TRUE QUALIFY is_attempt = 1;
+
+-- TRUE PROFIT PER NERVE, last 14 days, per crime and per action.
+CREATE OR REPLACE VIEW `torn-tracker-518400.torn.profit_per_nerve` AS
+SELECT crime, action, COUNT(*) attempts, SUM(nerve) nerve,
+  ROUND(100 * COUNTIF(NOT failed) / COUNT(*), 1) success_pct, COUNTIF(critical) critical_fails,
+  SUM(cash) cash, SUM(item_value) item_value, SUM(total_value) total_value,
+  ROUND(SUM(total_value) / SUM(nerve)) value_per_nerve, MAX(skill) skill_now,
+  COUNTIF(has_unpriced_items) attempts_with_unpriced_items
+FROM `torn-tracker-518400.torn.crime_attempts`
+WHERE ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 14 DAY)
+GROUP BY crime, action;
+
+-- SKILL CURVE: how success and value change with skill level, per crime (5-level buckets).
+CREATE OR REPLACE VIEW `torn-tracker-518400.torn.skill_curve` AS
+SELECT crime, DIV(skill, 5) * 5 skill_from, COUNT(*) attempts,
+  ROUND(100 * COUNTIF(NOT failed) / COUNT(*), 1) success_pct,
+  ROUND(SUM(total_value) / SUM(nerve)) value_per_nerve
+FROM `torn-tracker-518400.torn.crime_attempts`
+GROUP BY crime, skill_from;
+
+-- ONE ROW = ONE GYM SESSION, with happy and happy max from the last snapshot before it (within 15 min).
+CREATE OR REPLACE VIEW `torn-tracker-518400.torn.gym_sessions` AS
+WITH t AS (
+  SELECT ts, REGEXP_EXTRACT(title, r'Gym train (\w+)') stat,
+    CAST(JSON_VALUE(data, '$.gym') AS INT64) gym,
+    CAST(JSON_VALUE(data, '$.energy_used') AS INT64) energy,
+    CAST(JSON_VALUE(data, '$.happy_used') AS INT64) happy_used,
+    COALESCE(CAST(JSON_VALUE(data, '$.strength_increased') AS FLOAT64), CAST(JSON_VALUE(data, '$.defense_increased') AS FLOAT64),
+             CAST(JSON_VALUE(data, '$.speed_increased') AS FLOAT64), CAST(JSON_VALUE(data, '$.dexterity_increased') AS FLOAT64)) gain,
+    COALESCE(CAST(JSON_VALUE(data, '$.strength_before') AS FLOAT64), CAST(JSON_VALUE(data, '$.defense_before') AS FLOAT64),
+             CAST(JSON_VALUE(data, '$.speed_before') AS FLOAT64), CAST(JSON_VALUE(data, '$.dexterity_before') AS FLOAT64)) stat_before
+  FROM `torn-tracker-518400.torn.log_clean` WHERE title LIKE 'Gym train%'
+), ev AS (
+  SELECT ts, stat, gym, energy, happy_used, gain, stat_before, NULL happy, NULL happy_max, CAST(NULL AS TIMESTAMP) snap_ts, 1 is_train FROM t
+  UNION ALL
+  SELECT ts, NULL, NULL, NULL, NULL, NULL, NULL, happy, happy_max, ts, 0 FROM `torn-tracker-518400.torn.snapshots`
+), j AS (
+  SELECT *,
+    LAST_VALUE(happy IGNORE NULLS) OVER w snap_happy,
+    LAST_VALUE(happy_max IGNORE NULLS) OVER w snap_happy_max,
+    LAST_VALUE(snap_ts IGNORE NULLS) OVER w last_snap
+  FROM ev WINDOW w AS (ORDER BY ts, is_train ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+)
+SELECT ts, stat, gym, energy, happy_used, gain, stat_before, ROUND(gain / energy, 4) gain_per_energy,
+  IF(TIMESTAMP_DIFF(ts, last_snap, MINUTE) <= 15, snap_happy, NULL) happy_before,
+  IF(TIMESTAMP_DIFF(ts, last_snap, MINUTE) <= 15, snap_happy_max, NULL) happy_max,
+  CASE WHEN last_snap IS NULL OR TIMESTAMP_DIFF(ts, last_snap, MINUTE) > 15 OR snap_happy IS NULL OR snap_happy_max IS NULL THEN 'unknown'
+       WHEN snap_happy > snap_happy_max * 1.5 THEN 'happy jump'
+       WHEN snap_happy > snap_happy_max THEN 'above max'
+       ELSE 'normal' END happy_state
+FROM j WHERE is_train = 1;
+
+-- GYM EFFICIENCY: gain per energy by stat, gym and happy state.
+CREATE OR REPLACE VIEW `torn-tracker-518400.torn.gym_efficiency` AS
+SELECT stat, gym, happy_state, COUNT(*) sessions, SUM(energy) energy, ROUND(SUM(gain), 1) gain,
+  ROUND(SUM(gain) / SUM(energy), 4) gain_per_energy, MIN(ts) first_ts, MAX(ts) last_ts
+FROM `torn-tracker-518400.torn.gym_sessions`
+GROUP BY stat, gym, happy_state;
+
+-- WASTED REGEN per IST day, from 5-minute snapshots.
+-- Regen: energy 5 per 15 min (20/h), or per 10 min (30/h) when energy max is 150 (donator); nerve 1 per 5 min (12/h).
+CREATE OR REPLACE VIEW `torn-tracker-518400.torn.wasted_regen` AS
+WITH s AS (
+  SELECT ts, energy, energy_max, nerve, nerve_max,
+    LEAST(TIMESTAMP_DIFF(LEAD(ts) OVER (ORDER BY ts), ts, SECOND), 900) / 3600 hours
+  FROM `torn-tracker-518400.torn.snapshots`
+)
+SELECT DATE(ts, 'Asia/Kolkata') day,
+  ROUND(SUM(IF(energy_max IS NOT NULL AND energy >= energy_max, hours, 0)), 1) energy_full_hours,
+  ROUND(SUM(IF(energy_max IS NOT NULL AND energy >= energy_max, hours * IF(energy_max >= 150, 30, 20), 0))) energy_wasted,
+  ROUND(SUM(IF(nerve >= nerve_max, hours, 0)), 1) nerve_full_hours,
+  ROUND(SUM(IF(nerve >= nerve_max, hours * 12, 0))) nerve_wasted,
+  ROUND(SUM(hours), 1) hours_tracked
+FROM s WHERE hours IS NOT NULL
+GROUP BY day;
+
+-- MARKET EDGE: your item market trades against market value (same-day value if known, else latest).
+CREATE OR REPLACE VIEW `torn-tracker-518400.torn.market_edge` AS
+WITH tr AS (
+  SELECT ts, IF(title = 'Item market sell', 'sell', 'buy') side,
+    CAST(JSON_VALUE(data, '$.items[0].id') AS INT64) item_id,
+    CAST(JSON_VALUE(data, '$.items[0].qty') AS INT64) qty,
+    CAST(JSON_VALUE(data, '$.cost_each') AS INT64) price_each,
+    CAST(JSON_VALUE(data, '$.cost_total') AS INT64) total
+  FROM `torn-tracker-518400.torn.log_clean` WHERE title IN ('Item market sell', 'Item market buy')
+)
+SELECT tr.*, COALESCE(d.name, l.name) item, COALESCE(d.market_value, l.market_value) market_value,
+  ROUND(100 * (tr.price_each / NULLIF(COALESCE(d.market_value, l.market_value), 0) - 1), 1) pct_vs_value,
+  d.market_value IS NULL value_is_latest_not_same_day
+FROM tr
+LEFT JOIN `torn-tracker-518400.torn.item_values` d ON d.item_id = tr.item_id AND d.day = DATE(tr.ts)
+LEFT JOIN `torn-tracker-518400.torn.item_value_latest` l ON l.item_id = tr.item_id;
