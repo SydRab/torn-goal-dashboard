@@ -312,20 +312,22 @@ def sync_log(state, budget_s=50):
                 to = min(r["_t"] for r in rows)
                 time.sleep(0.7)
             st["newest"] = max(st["newest"], st.pop("newest_seen", 0))
-        # backfill older history
+        # backfill older history. v2: a short page no longer ends the backfill; only a page with nothing older does
+        if st.get("backfill_v") != 2:
+            st["backfill_v"], st["backfill_done"] = 2, False
         while not st.get("backfill_done") and time.time() - start < budget_s:
             rows = log_page(to=st.get("cursor"))
             if st.get("cursor"):
                 rows = [r for r in rows if r["_t"] <= st["cursor"]]
-            if not rows:
+            older = [r for r in rows if not st.get("cursor") or r["_t"] < st["cursor"]]
+            st["last_page"] = len(rows)
+            if not older:
                 st["backfill_done"] = True
                 break
             bq_load("log", strip(rows))
             loaded += len(rows)
             st["newest"] = max(st.get("newest") or 0, max(r["_t"] for r in rows))
             oldest = min(r["_t"] for r in rows)
-            if len(rows) < 100 or oldest == st.get("cursor"):
-                st["backfill_done"] = True
             st["cursor"] = oldest
             st["backfilled"] = st.get("backfilled", 0) + len(rows)
             time.sleep(0.7)
