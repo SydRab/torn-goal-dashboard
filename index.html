@@ -238,7 +238,7 @@ function alertState(){
   if(b.happy)s.happy=b.happy.current>b.happy.maximum;
   s.booster=live(cd.booster)<=0;if(C.using_xanax)s.drug=live(cd.drug)<=0;
   s.edu=U.education_timeleft!=null&&live(U.education_timeleft)<=0&&!U.education_current;
-  s.landed=U.travel?live(U.travel.time_left)<=0:true;
+  s.flying=!!U.travel&&live(U.travel.time_left)>0;s.landed=!!(prevAlert&&prevAlert.flying)&&!s.flying;
   s.bank=U.city_bank?(!U.city_bank.amount||live(U.city_bank.time_left)<=0):false;
   s.cash=U.money_onhand>C.cash_max;
   return s;

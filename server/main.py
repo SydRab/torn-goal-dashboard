@@ -247,7 +247,7 @@ def flags(u, cfg):
     if cfg.get("using_xanax"):
         f["drug"] = cd.get("drug", 0) == 0
     f["edu"] = u.get("education_timeleft") == 0 and not u.get("education_current")
-    f["landed"] = tr.get("time_left", 0) == 0
+    f["flying"] = (tr.get("time_left") or 0) > 0  # "landed" = flying -> not flying, worked out in task_track
     f["bank"] = (not cb.get("amount")) or cb.get("time_left", 0) == 0
     f["cash"] = (u.get("money_onhand") or 0) > cfg["cash_max"]
     return f
@@ -669,8 +669,9 @@ def task_track():
     prev = state.get("flags")
     sent = 0
     if prev is not None:
+        f["landed"] = bool(prev.get("flying")) and not f.get("flying")
         for k, v in f.items():
-            if v and not prev.get(k):
+            if k in MESSAGES and v and not prev.get(k):
                 extra = ""
                 if k == "landed":
                     extra = f" ({u.get('travel', {}).get('destination', '')})"
