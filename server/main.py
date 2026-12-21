@@ -332,7 +332,8 @@ def sync_log(state, budget_s=50):
         st.pop("error", None)
     except Exception as e:
         st["error"] = str(e)
-        st["error_until"] = time.time() + 6 * 3600
+        # short pause so a fixed key (e.g. a new Full Access key) is picked up within 30 minutes
+        st["error_until"] = time.time() + 30 * 60
         print("log sync:", e)
     return loaded
 
