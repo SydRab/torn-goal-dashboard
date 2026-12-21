@@ -628,6 +628,28 @@ def api_config():
     return jsonify(config=cfg)
 
 
+@app.route("/api/checklist", methods=["GET", "POST", "OPTIONS"])
+def api_checklist():
+    """Daily checklist ticks, shared by every device. Stored as {tct_day: {item: true}}, last 3 days kept."""
+    g = guard()
+    if g:
+        return g
+    data = gcs_get("checklist.json", {})
+    if request.method == "POST":
+        body = request.get_json(silent=True) or {}
+        day, item = str(body.get("day", ""))[:10], str(body.get("item", ""))[:120]
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) or not item:
+            return jsonify(error="day and item required"), 400
+        d = data.setdefault(day, {})
+        if body.get("checked"):
+            d[item] = True
+        else:
+            d.pop(item, None)
+        data = {k: data[k] for k in sorted(data)[-3:]}
+        gcs_put("checklist.json", data)
+    return jsonify(checklist=data)
+
+
 @app.post("/tasks/track")
 def task_track():
     token = request.headers.get("X-Task-Token", "")

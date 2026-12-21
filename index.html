@@ -165,12 +165,13 @@ function setStatus(t,cls){$('status').innerHTML=`<span class="${cls||''}">${esc(
 async function refreshLive(){const d=await api('/api/live');U=d.user;U._t=d.fetched||Date.now();T=d.torn}
 async function refreshHistory(){try{HISTORY=(await api('/api/history?days=180')).history||{}}catch(e){console.log(e)}}
 async function refreshMarket(){try{MKT=(await api('/api/market')).market||[];$('scanStatus').textContent=MKT.length?'Last tracker scan '+new Date(Math.max(...MKT.map(m=>Date.parse(m.ts)))).toLocaleTimeString():'No scans saved yet'}catch(e){$('scanStatus').textContent=e.message}}
+async function loadChecks(){try{const srv=(await api('/api/checklist')).checklist||{};const c={};for(const k of Object.keys(srv))if(k>=tct())c[k]=srv[k];LS.set('check',c)}catch(e){console.log(e)}}
 async function loadConfig(){try{C={...C,...(await api('/api/config')).config};fillCfg()}catch(e){console.log(e)}}
 let lastSlow=0;
 async function refreshAll(force){
   if(!server||!pw){setStatus('Connect in Settings','warn');render();return}
   try{
-    setStatus('Refreshing…');await refreshLive();
+    setStatus('Refreshing…');await Promise.all([refreshLive(),loadChecks()]);
     if(force||Date.now()-lastSlow>5*60000){lastSlow=Date.now();await Promise.all([refreshHistory(),refreshMarket(),loadConfig()])}
     setStatus('Live · '+new Date().toLocaleTimeString(),'good');
   }catch(e){setStatus(e.message,'bad')}
@@ -321,7 +322,7 @@ function renderChecklist(){
   const c=LS.get('check',{}),day=c[tct()]||{};
   $('checklist').innerHTML=checklistItems().map((i,n)=>`<label class="${day[i]?'done':''}"><input type="checkbox" data-i="${n}" ${day[i]?'checked':''}><span>${esc(i)}</span></label>`).join('');
 }
-$('checklist').addEventListener('change',e=>{const i=checklistItems()[e.target.dataset.i];const c=LS.get('check',{});const d=c[tct()]=c[tct()]||{};d[i]=e.target.checked;for(const k of Object.keys(c))if(k<tct())delete c[k];LS.set('check',c);render()});
+$('checklist').addEventListener('change',e=>{const i=checklistItems()[e.target.dataset.i];const c=LS.get('check',{});const d=c[tct()]=c[tct()]||{};d[i]=e.target.checked;for(const k of Object.keys(c))if(k<tct())delete c[k];LS.set('check',c);render();if(server&&pw)api('/api/checklist',{method:'POST',body:{day:tct(),item:i,checked:e.target.checked}}).catch(err=>setStatus('Checklist not saved: '+err.message,'bad'))});
 
 function renderCrimes(){
   $('crimeTbl').innerHTML='<tr><th>Crime</th><th class="n">Now</th><th class="n">Target</th><th>Progress</th></tr>'+CR.map((c,i)=>`<tr><td>${esc(c[0])}</td><td class="n"><input data-i="${i}" data-f="1" type="number" value="${esc(c[1])}" style="width:90px"></td><td class="n"><input data-i="${i}" data-f="2" type="number" value="${esc(c[2])}" style="width:90px"></td><td style="min-width:120px">${bar(+c[1],+c[2])}</td></tr>`).join('');
