@@ -67,8 +67,9 @@ gcloud projects add-iam-policy-binding "$PROJECT" --member="serviceAccount:${PNU
   --role=roles/cloudbuild.builds.builder --condition=None >/dev/null 2>&1 || true
 
 say "Building and deploying the server (3-5 min the first time)"
+if gcloud run deploy --help 2>/dev/null | grep -q -- "--allow-unauthenticated"; then PUBLIC="--allow-unauthenticated"; else PUBLIC="--no-invoker-iam-check"; fi
 gcloud run deploy "$SERVICE" --source server --region "$REGION" --service-account "$SA" \
-  --allow-unauthenticated --max-instances 2 --memory 512Mi --timeout 120 \
+  $PUBLIC --max-instances 2 --memory 512Mi --timeout 120 \
   --set-env-vars "PROJECT=$PROJECT,BUCKET=$BUCKET,DATASET=torn,ALLOWED_ORIGINS=$ORIGINS" \
   --set-secrets "TORN_API_KEY=torn-api-key:latest,DASHBOARD_PASSWORD=dashboard-password:latest,TELEGRAM_BOT_TOKEN=telegram-bot-token:latest,TELEGRAM_CHAT_ID=telegram-chat-id:latest,TASK_TOKEN=task-token:latest" \
   --quiet
