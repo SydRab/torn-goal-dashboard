@@ -71,8 +71,8 @@ svg{display:block;width:100%}
 </section>
 
 <section id="market">
-  <div class="card"><h2>Item market flips</h2>
-  <p class="mut">The tracker scans your watchlist every 30 minutes and keeps 7 days of prices in BigQuery. A deal means the cheapest listing is under Torn's market value by your deal % after the selling fee. "7-day median" shows what the cheapest listing usually costs, so you can tell a real dip from normal noise. You still buy and sell by hand.</p>
+  <div class="card"><h2>Buy low, sell high</h2>
+  <p class="mut">Each item is compared with its own last 7 days of 30-minute scans, not with a one-off listing. <b>Low band</b> = its cheapest 20% of prices, <b>high band</b> = its priciest 20%. <b>Buy</b> shows when a buy-list item is in its low band, at least 3% under typical, with enough units near that price to still be there when you open the market. <b>Sell</b> shows when a sell-list item is in its high band. "Cheapest hour" appears after 3 days of data. Signals start after about a day of scans. You still buy and sell by hand.</p>
   <button class="pri" id="scanBtn">Scan now</button> <span class="mut" id="scanStatus"></span>
   <div class="scroll" style="margin-top:10px"><table id="mktTbl"></table></div></div>
 </section>
@@ -103,10 +103,11 @@ svg{display:block;width:100%}
   <div class="form">
     <label>Warn when cash on hand is over ($)<input id="c_cash_max" type="number"></label>
     <label>Selling fee % (used in flips and travel)<input id="c_fee_pct" type="number" step="0.5"></label>
-    <label>Flag a deal at % profit or more<input id="c_deal_pct" type="number" step="0.5"></label>
+    <label>Buy alert only with at least this many units near the low price<input id="c_min_qty" type="number" min="1"></label>
     <label>Market scan every (minutes, min 10)<input id="c_market_every_min" type="number" min="10"></label>
     <label><span><input type="checkbox" id="c_using_xanax"> Alert when the drug cooldown clears (I'm using Xanax)</span></label>
-    <label>Market watchlist (one item name per line)<textarea id="c_watchlist"></textarea></label>
+    <label>Buy list: items you use and want cheap (one per line)<textarea id="c_watchlist"></textarea></label>
+    <label>Sell list: items you hold and want to sell high (one per line)<textarea id="c_sell_list"></textarea></label>
   </div>
   <p><button class="pri" id="saveCfgBtn">Save tracker settings</button> <span class="mut" id="cfgMsg"></span></p>
   </div>
@@ -137,7 +138,7 @@ const DEFAULT_SERVER='';
 const DEF={poll:60,capacity:14,speed:1,goalLevel:15,statGoal:20000,nnb:'36,41',
  edu:['CMT2570 Fundamentals Of Computer Architecture','CMT2128 Overclocking','CMT2129 Advanced Overclocking'].join('\n')};
 let S={...DEF,...LS.get('settings',{})};
-let C={cash_max:200000,fee_pct:5,deal_pct:8,market_every_min:30,using_xanax:false,watchlist:[]};
+let C={cash_max:200000,fee_pct:5,min_qty:10,market_every_min:30,using_xanax:false,watchlist:[],sell_list:[]};
 let server=LS.get('server','')||DEFAULT_SERVER;
 let pw=LS.get('pw','')||SS.get('pw');
 let U=null,T=null,HISTORY={},MKT=[],TRV=[];
@@ -225,7 +226,9 @@ function recs(){
   if(U.money_onhand>C.cash_max)r.push({p:1,t:'Cash on hand can be mugged',d:`${fmt$(U.money_onhand)} on hand. Park it in the PULP vault.`});
   if(U.level<S.goalLevel)r.push({p:2,t:`Level ${U.level} → ${S.goalLevel}`,d:`${S.goalLevel-U.level} levels to go before international travel unlocks.`});
   const left=checklistLeft();if(left)r.push({p:2,t:`${left} daily checklist items open`,d:'See the Today tab.'});
-  const deals=MKT.filter(x=>x.deal);if(deals.length)r.push({p:1,t:`${deals.length} market deal${deals.length>1?'s':''} on the watchlist`,d:deals.slice(0,4).map(x=>`${x.name} (+${x.pct.toFixed(0)}%)`).join(', ')});
+  const bw=MKT.filter(x=>x.signal==='buy'),sw=MKT.filter(x=>x.signal==='sell');
+  if(bw.length)r.push({p:1,t:`Buy window: ${bw.map(x=>x.name).join(', ')}`,d:bw.slice(0,4).map(x=>`${x.name} ${fmt$(x.low)} (${x.vs_med.toFixed(0)}% vs typical, ${fmtN(x.qty)} units)`).join('; ')});
+  if(sw.length)r.push({p:1,t:`Sell window: ${sw.map(x=>x.name).join(', ')}`,d:sw.slice(0,4).map(x=>`${x.name} ${fmt$(x.low)} (+${x.vs_med.toFixed(0)}% vs typical)`).join('; ')});
   const nnb=b.nerve?.maximum;const tg=S.nnb.split(',').map(Number).filter(Boolean).find(x=>x>nnb);if(nnb&&tg)r.push({p:2,t:`NNB ${nnb} → ${tg}`,d:'NNB grows from crime success, not OCs. Keep using all your nerve on safe crimes.'});
   return r.sort((a,b)=>a.p-b.p);
 }
@@ -332,8 +335,10 @@ $('crimeTbl').addEventListener('change',e=>{const i=e.target.dataset.i,f=e.targe
 /* ---------- market ---------- */
 function renderMkt(){
   if(!MKT.length){$('mktTbl').innerHTML='<tr><td class="mut">No prices saved yet. The tracker fills this in every 30 minutes, or press Scan now.</td></tr>';return}
-  $('mktTbl').innerHTML='<tr><th>Item</th><th class="n">Cheapest now</th><th class="n">Qty</th><th class="n">7-day median</th><th class="n">7-day low</th><th class="n">Market value</th><th class="n">Profit each after fee</th><th class="n">%</th></tr>'+
-  MKT.map(m=>{const dip=m.med7&&m.low?((m.med7-m.low)/m.med7*100):null;return `<tr><td>${esc(m.name)}${m.deal?' <span class="pill good">deal</span>':''}${dip>=5?` <span class="pill warn">${dip.toFixed(0)}% under median</span>`:''}</td><td class="n">${fmt$(m.low)}</td><td class="n">${fmtN(m.qty)}</td><td class="n">${fmt$(m.med7)}</td><td class="n">${fmt$(m.min7)}</td><td class="n">${fmt$(m.mv)}</td><td class="n ${m.profit>0?'good':'bad'}">${fmt$(m.profit)}</td><td class="n">${m.pct!=null?m.pct.toFixed(1)+'%':'–'}</td></tr>`}).join('');
+  const pill=m=>m.signal==='buy'?' <span class="pill good">buy</span>':m.signal==='sell'?' <span class="pill warn">sell</span>':(!m.ready?' <span class="pill">learning</span>':'');
+  const role=m=>[m.buy?'buy list':'',m.sell?'sell list':''].filter(Boolean).join(', ');
+  $('mktTbl').innerHTML='<tr><th>Item</th><th class="n">Cheapest now</th><th class="n">Units near it</th><th class="n">vs typical</th><th class="n">Low band</th><th class="n">Typical</th><th class="n">High band</th><th class="n">Cheapest hour (IST)</th></tr>'+
+  MKT.map(m=>`<tr><td>${esc(m.name)}${pill(m)}<br><span class="mut">${esc(role(m))}</span></td><td class="n">${fmt$(m.low)}</td><td class="n">${fmtN(m.qty)}</td><td class="n ${m.vs_med<0?'good':m.vs_med>0?'bad':''}">${m.vs_med!=null?(m.vs_med>0?'+':'')+m.vs_med.toFixed(1)+'%':'–'}</td><td class="n">${fmt$(m.p20)}</td><td class="n">${fmt$(m.med7)}</td><td class="n">${fmt$(m.p80)}</td><td class="n">${m.cheap_hour!=null?String(m.cheap_hour).padStart(2,'0')+':00':'–'}</td></tr>`).join('');
 }
 $('scanBtn').addEventListener('click',async()=>{
   $('scanStatus').textContent='Scanning (about 15 seconds)…';
@@ -366,7 +371,7 @@ function renderTravel(){
 
 /* ---------- settings ---------- */
 function fillCfg(){
-  for(const k of ['cash_max','fee_pct','deal_pct','market_every_min'])$('c_'+k).value=C[k];
+  for(const k of ['cash_max','fee_pct','min_qty','market_every_min'])$('c_'+k).value=C[k];$('c_sell_list').value=(C.sell_list||[]).join('\n');
   $('c_using_xanax').checked=!!C.using_xanax;$('c_watchlist').value=(C.watchlist||[]).join('\n');
 }
 function loadForm(){
@@ -382,8 +387,8 @@ $('connectBtn').addEventListener('click',async()=>{
   catch(e){$('connMsg').textContent=e.message}
 });
 $('saveCfgBtn').addEventListener('click',async()=>{
-  const body={using_xanax:$('c_using_xanax').checked,watchlist:$('c_watchlist').value.split('\n').map(s=>s.trim()).filter(Boolean)};
-  for(const k of ['cash_max','fee_pct','deal_pct','market_every_min'])body[k]=+$('c_'+k).value;
+  const body={using_xanax:$('c_using_xanax').checked,watchlist:$('c_watchlist').value.split('\n').map(s=>s.trim()).filter(Boolean),sell_list:$('c_sell_list').value.split('\n').map(s=>s.trim()).filter(Boolean)};
+  for(const k of ['cash_max','fee_pct','min_qty','market_every_min'])body[k]=+$('c_'+k).value;
   $('cfgMsg').textContent='Saving…';
   try{C={...C,...(await api('/api/config',{method:'POST',body})).config};fillCfg();$('cfgMsg').textContent='Saved on the server.';render()}
   catch(e){$('cfgMsg').textContent=e.message}

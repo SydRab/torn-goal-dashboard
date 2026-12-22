@@ -41,6 +41,8 @@ DEFAULT_CFG = {
     "cash_max": 200000,
     "fee_pct": 5,
     "deal_pct": 8,
+    "min_qty": 10,        # buy alert only when at least this many units sit near the lowest price
+    "sell_list": [],      # items you hold and want a sell-high alert for
     "market_every_min": 30,
     "watchlist": ["Xanax", "Ecstasy", "Lollipop", "Box of Chocolates", "Bag of Bon Bons", "Energy Drink",
                   "Camel Plushie", "Panda Plushie", "Lion Plushie", "Dahlia", "Orchid", "Ceibo Flower", "Edelweiss"],
@@ -195,7 +197,8 @@ def scan_market(cfg):
     by_name = {v[0].lower(): k for k, v in cat.items() if v[0]}
     fee = cfg["fee_pct"] / 100
     rows = []
-    for name in cfg["watchlist"]:
+    names = list(dict.fromkeys([*cfg["watchlist"], *cfg.get("sell_list", [])]))
+    for name in names:
         iid = by_name.get(str(name).lower())
         if not iid:
             continue
@@ -209,11 +212,36 @@ def scan_market(cfg):
         mv = cat[iid][1]
         low = listings[0].get("price") if listings else None
         pct = ((mv * (1 - fee) - low) / low * 100) if low else None
+        depth = sum(int(x.get("amount") or 0) for x in listings if low and (x.get("price") or 0) <= low * 1.02)
         rows.append({"ts": now_iso(), "item_id": int(iid), "item": cat[iid][0], "lowest": to_int(low),
-                     "lowest_qty": to_int(listings[0].get("amount")) if listings else None,
+                     "lowest_qty": to_int(listings[0].get("amount")) if listings else None, "depth_qty": depth,
                      "market_value": to_int(mv), "profit_pct": to_float(pct)})
         time.sleep(0.6)
     return rows
+
+
+def market_alerts(state, cfg, now):
+    """Telegram when an item ENTERS its buy or sell band (not every scan it stays there); 6 h cooldown per item."""
+    seen, prev = state.setdefault("mkt_seen", {}), state.get("mkt_sig", {})
+    state.pop("deals", None)
+    cur, sent = {}, 0
+    for m in market_view(cfg):
+        if not m["signal"]:
+            continue
+        key = f"{m['id']}:{m['signal']}"
+        cur[key] = True
+        if prev.get(key) or now - seen.get(key, 0) < 6 * 3600:
+            continue
+        if m["signal"] == "buy":
+            telegram(f"Buy window: {m['name']} at {money(m['low'])}, {m['qty']} units near that price. "
+                     f"Its 7-day low band is {money(m['p20'])}, typical {money(m['med7'])}.")
+        else:
+            telegram(f"Sell window: {m['name']} cheapest listing is {money(m['low'])}, in its 7-day high band "
+                     f"(typical {money(m['med7'])}). List just under {money(m['low'])}.")
+        seen[key] = now
+        sent += 1
+    state["mkt_sig"] = cur
+    return sent
 
 
 def snapshot_row(u):
@@ -521,26 +549,27 @@ def api_history():
 
 
 def market_view(cfg):
-    rows = bq_query(f"""
-        WITH r AS (SELECT * FROM `{PROJECT}.{DATASET}.market_prices`
-                   WHERE ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY) AND lowest IS NOT NULL)
-        SELECT item_id, ANY_VALUE(item) AS item,
-               ARRAY_AGG(STRUCT(ts, lowest, lowest_qty, market_value) ORDER BY ts DESC LIMIT 1)[OFFSET(0)] AS last,
-               APPROX_QUANTILES(lowest, 2)[OFFSET(1)] AS med7, MIN(lowest) AS min7, COUNT(*) AS n
-        FROM r GROUP BY item_id""")
-    fee = cfg["fee_pct"] / 100
-    wanted = [str(w).lower() for w in cfg["watchlist"]]
+    """Each item against its OWN last 7 days: low band = cheapest 20% of scans, high band = priciest 20%."""
+    rows = bq_query(f"SELECT * FROM `{PROJECT}.{DATASET}.market_bands`")
+    buy = {str(w).lower() for w in cfg["watchlist"]}
+    sell = {str(w).lower() for w in cfg.get("sell_list", [])}
     out = []
     for r in rows:
-        last = r["last"]
-        low, mv = last["lowest"], last["market_value"] or 0
-        profit = mv * (1 - fee) - low if low else None
-        pct = profit / low * 100 if low else None
-        out.append({"id": r["item_id"], "name": r["item"], "low": low, "qty": last["lowest_qty"], "mv": mv,
-                    "med7": r["med7"], "min7": r["min7"], "n": r["n"], "ts": last["ts"].isoformat(),
-                    "profit": profit, "pct": pct, "deal": pct is not None and pct >= cfg["deal_pct"],
-                    "watched": str(r["item"]).lower() in wanted})
-    out.sort(key=lambda x: -(x["pct"] if x["pct"] is not None else -999))
+        name, low, depth = r["item"], r["low"], r["depth"] or 0
+        ready = (r["n"] or 0) >= 48  # about a day of 30-minute scans before bands mean anything
+        signal = None
+        if ready and low is not None:
+            # in the band AND at least 3% from typical, so flat-priced items don't trigger on noise
+            if name.lower() in buy and low <= r["p20"] and low <= r["p50"] * 0.97 and depth >= cfg.get("min_qty", 10):
+                signal = "buy"
+            elif name.lower() in sell and low >= r["p80"] and low >= r["p50"] * 1.03:
+                signal = "sell"
+        out.append({"id": r["item_id"], "name": name, "low": low, "qty": depth, "mv": r["mv"],
+                    "p20": r["p20"], "med7": r["p50"], "p80": r["p80"], "min7": r["min7"], "n": r["n"],
+                    "cheap_hour": r["cheap_hour"], "ts": r["ts"].isoformat() if r["ts"] else None,
+                    "ready": ready, "signal": signal, "buy": name.lower() in buy, "sell": name.lower() in sell,
+                    "vs_med": (low / r["p50"] - 1) * 100 if low and r["p50"] else None})
+    out.sort(key=lambda x: (x["signal"] is None, x["vs_med"] if x["vs_med"] is not None else 999))
     return out
 
 
@@ -622,6 +651,13 @@ def api_config():
     cfg["market_every_min"] = max(10, cfg["market_every_min"])
     if "using_xanax" in body:
         cfg["using_xanax"] = bool(body["using_xanax"])
+    if "min_qty" in body:
+        try:
+            cfg["min_qty"] = max(1, int(float(body["min_qty"])))
+        except (TypeError, ValueError):
+            pass
+    if isinstance(body.get("sell_list"), list):
+        cfg["sell_list"] = [str(x).strip()[:60] for x in body["sell_list"] if str(x).strip()][:40]
     if isinstance(body.get("watchlist"), list):
         cfg["watchlist"] = [str(x).strip()[:60] for x in body["watchlist"] if str(x).strip()][:40]
     gcs_put("config.json", cfg)
@@ -695,14 +731,10 @@ def task_track():
             bq_load("market_prices", rows)
         except Exception as e:
             errors.append(f"market: {e}")
-        seen = state.setdefault("deals", {})
-        fee = cfg["fee_pct"] / 100
-        for r in rows:
-            if r["profit_pct"] is not None and r["profit_pct"] >= cfg["deal_pct"] and now - seen.get(str(r["item_id"]), 0) > 6 * 3600:
-                telegram(f"Market deal: {r['item']} at {money(r['lowest'])} (x{r['lowest_qty']}), value "
-                         f"{money(r['market_value'])}, about +{r['profit_pct']:.0f}% after {cfg['fee_pct']:g}% fee.")
-                seen[str(r["item_id"])] = now
-                sent += 1
+        try:
+            sent += market_alerts(state, cfg, now)
+        except Exception as e:
+            errors.append(f"market alerts: {e}")
 
     log_rows = 0
     try:

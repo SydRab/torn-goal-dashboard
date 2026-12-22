@@ -153,3 +153,25 @@ SELECT tr.*, COALESCE(d.name, l.name) item, COALESCE(d.market_value, l.market_va
 FROM tr
 LEFT JOIN `torn-tracker-518400.torn.item_values` d ON d.item_id = tr.item_id AND d.day = DATE(tr.ts)
 LEFT JOIN `torn-tracker-518400.torn.item_value_latest` l ON l.item_id = tr.item_id;
+
+-- MARKET BANDS: each watchlist item against its own last 7 days of 30-minute scans.
+-- low band = cheapest 20% of scans (p20), high band = priciest 20% (p80). depth = units within 2% of the lowest price.
+ALTER TABLE `torn-tracker-518400.torn.market_prices` ADD COLUMN IF NOT EXISTS depth_qty INT64;
+
+CREATE OR REPLACE VIEW `torn-tracker-518400.torn.market_bands` AS
+WITH r AS (
+  SELECT * FROM `torn-tracker-518400.torn.market_prices`
+  WHERE ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY) AND lowest IS NOT NULL
+), hours AS (
+  SELECT item_id, EXTRACT(HOUR FROM ts AT TIME ZONE 'Asia/Kolkata') h, APPROX_QUANTILES(lowest, 2)[OFFSET(1)] med
+  FROM r GROUP BY 1, 2
+), cheap AS (
+  SELECT item_id, ARRAY_AGG(h ORDER BY med LIMIT 1)[OFFSET(0)] cheap_hour FROM hours GROUP BY 1
+)
+SELECT r.item_id, ANY_VALUE(r.item) item, COUNT(*) n,
+  APPROX_QUANTILES(r.lowest, 10)[OFFSET(2)] p20, APPROX_QUANTILES(r.lowest, 10)[OFFSET(5)] p50,
+  APPROX_QUANTILES(r.lowest, 10)[OFFSET(8)] p80, MIN(r.lowest) min7,
+  ARRAY_AGG(STRUCT(r.ts AS ts, r.lowest AS low, IFNULL(r.depth_qty, r.lowest_qty) AS depth, r.market_value AS mv) ORDER BY r.ts DESC LIMIT 1)[OFFSET(0)].*,
+  IF(TIMESTAMP_DIFF(MAX(r.ts), MIN(r.ts), HOUR) >= 72, ANY_VALUE(c.cheap_hour), NULL) cheap_hour
+FROM r LEFT JOIN cheap c USING (item_id)
+GROUP BY r.item_id;
