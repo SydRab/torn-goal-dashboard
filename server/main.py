@@ -44,10 +44,10 @@ DEFAULT_CFG = {
     "min_qty": 10,        # buy alert only when at least this many units sit near the lowest price
     "sell_list": [],      # items you hold and want a sell-high alert for
     # goals scorecard: daily targets per IST day, plus dated goals as "<what> <target> by YYYY-MM-DD"
-    "targets": {"nerve_day": 125, "energy_day": 400, "xanax_day": 1, "travel_profit_day": 1500000},
+    "targets": {"nerve_day": 125, "energy_day": 400, "xanax_day": 1, "travel_profit_day": 1300000},
     "dated_goals": ["total stats 3700 by 2027-01-06", "shoplifting skill 25 by 2027-01-06"],
     "goal_check_ist": "21:00",   # evening Telegram: what's still behind today
-    "bedtime_ist": "23:30",      # reminder to start the overnight flight
+    "bedtime_ist": "23:30",      # overnight run: outbound must LAND before this (you buy awake), return flies while you sleep
     "overnight_trip": "UAE",
     "market_every_min": 30,
     "watchlist": ["Xanax", "Ecstasy", "Lollipop", "Box of Chocolates", "Bag of Bon Bons", "Energy Drink",
@@ -340,6 +340,29 @@ def at_ist(hhmm, window_min):
     return start <= now < start + datetime.timedelta(minutes=window_min)
 
 
+def overnight_one_way_min(dest):
+    """Your logged one-way minutes to the overnight destination, else the standard table x your speed factor."""
+    code = next((c for c, v in FLY.items() if v[0].lower() == dest.lower() or c == dest.lower()[:3]), "uae")
+    try:
+        prof, _ = travel_profile()
+    except Exception:
+        prof = {}
+    p = prof.get(FLY_META[code][0]) or {}
+    if p.get("out_secs"):
+        return p["out_secs"] / 60
+    ratios = [q["out_secs"] / 60 / FLY[c][1] for c, (cid, _) in FLY_META.items() for q in [prof.get(cid)] if q and q.get("out_secs")]
+    return FLY[code][1] * (sorted(ratios)[len(ratios) // 2] if ratios else 1.0)
+
+
+def leave_by_ist(bedtime, minutes_before):
+    try:
+        h, m = (int(x) for x in str(bedtime).split(":"))
+    except ValueError:
+        return None
+    t = (h * 60 + m - int(round(minutes_before))) % (24 * 60)
+    return f"{t // 60:02d}:{t % 60:02d}"
+
+
 def timed_reminders(state, cfg, u, oc):
     """Once-a-day reminders at your IST times, plus a 6-hourly nag while you're not in an OC."""
     sent, now, day = 0, time.time(), datetime.datetime.now(IST).date().isoformat()
@@ -353,12 +376,15 @@ def timed_reminders(state, cfg, u, oc):
             telegram("Goal check: every daily target is hit today.")
         r["goal_check"], sent = day, sent + 1
     flying = (u.get("travel", {}).get("time_left") or 0) > 0
-    if at_ist(cfg.get("bedtime_ist", "23:30"), 90) and r.get("bedtime") != day:
+    dest = str(cfg.get("overnight_trip", "UAE"))
+    one_way = overnight_one_way_min(dest)
+    leave = leave_by_ist(cfg.get("bedtime_ist", "23:30"), one_way + 15)  # 15 min to buy and turn around
+    if leave and at_ist(leave, 60) and r.get("overnight") != day:
         if not flying:
-            telegram(f"Bedtime: start the overnight {cfg.get('overnight_trip', 'UAE')} trip before you sleep, "
-                     "and put spare cash in the vault.")
+            telegram(f"Overnight run: leave for {dest} by {leave} IST. You land about 15 minutes before your "
+                     f"{cfg.get('bedtime_ist', '23:30')} bedtime: buy, start the return flight, then sleep while it flies home.")
             sent += 1
-        r["bedtime"] = day
+        r["overnight"] = day
     if oc is not None and oc.get("in_oc"):
         r["no_oc"] = 0
     elif oc is not None and now - r.get("no_oc", 0) >= 6 * 3600:

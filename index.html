@@ -126,7 +126,7 @@ svg{display:block;width:100%}
     <label>Travel profit per day ($)<input id="t_travel_profit_day" type="number"></label>
     <label>Dated goals, one per line, like "total stats 3700 by 2027-01-06" or "shoplifting skill 25 by 2027-01-06"<textarea id="c_dated_goals"></textarea></label>
     <label>Evening goal check (IST, HH:MM)<input id="c_goal_check_ist"></label>
-    <label>Bedtime flight reminder (IST, HH:MM)<input id="c_bedtime_ist"></label>
+    <label>Bedtime (IST, HH:MM): the overnight outbound must land before it<input id="c_bedtime_ist"></label>
     <label>Overnight trip destination<input id="c_overnight_trip"></label>
   </div>
   <p><button class="pri" id="saveCfgBtn">Save tracker settings</button> <span class="mut" id="cfgMsg"></span></p>
@@ -414,6 +414,11 @@ function renderTravel(){
   $('trvPick').innerHTML=`<p class="mut">Capacity ${TRVMETA.capacity}${TRVMETA.capacity_seen?' (from your log)':''} · cash on hand ${fmt$(U?.money_onhand)} · ${hrs}h available${C.bedtime_ist?' (until bedtime '+esc(C.bedtime_ist)+')':''}</p>`+
     (pick.length?pick.map((r,i)=>`<div class="row"><span>${i?'':'<b>Best: </b>'}${esc(r.name)} from ${esc(r.country)} ${riskPill(r)}<br><span class="mut">buy ${TRVMETA.capacity} × ${fmt$(r.cost)} = ${fmt$(r.need_cash)} with ticket · back in ${tm2(r.mins)}${r.at_arrival!=null?` · ~${fmtN(Math.max(r.at_arrival,0))} left at landing`:''}</span></span><b>${fmt$(r.trip)} · ${fmt$(r.hr)}/h</b></div>`).join('')
       :'<p class="bad">Nothing fits those filters. Untick one, or add hours.</p>');
+  // overnight: outbound lands before bed (you buy awake), return flies while you sleep -> rank by profit per trip
+  const night=TRV.filter(r=>r.trip>0&&r.one_way+15<=hrs*60&&r.mins>hrs*60&&(!$('trvAfford').checked||r.affordable!==false)&&(!$('trvSafe').checked||!bad(r))).sort((a,b)=>b.trip-a.trip).slice(0,3);
+  const leaveBy=r=>{const [h,m]=String(C.bedtime_ist||'23:30').split(':').map(Number);const t=((h*60+(m||0)-Math.round(r.one_way)-15)%1440+1440)%1440;return `${String(Math.floor(t/60)).padStart(2,'0')}:${String(t%60).padStart(2,'0')}`};
+  if(night.length)$('trvPick').innerHTML+=`<h3 style="margin-top:12px">Overnight: land before bed, return while you sleep</h3><p class="mut">Ranked by profit per trip, since the flight home happens while you sleep. Leave by the time shown so you land about 15 minutes before bedtime.</p>`+
+    night.map(r=>`<div class="row"><span>${esc(r.name)} from ${esc(r.country)} ${riskPill(r)}<br><span class="mut">leave by ${leaveBy(r)} IST · lands in ${tm2(r.one_way)} · needs ${fmt$(r.need_cash)}${r.at_arrival!=null?` · ~${fmtN(Math.max(r.at_arrival,0))} left at landing`:''}</span></span><b>${fmt$(r.trip)}</b></div>`).join('');
   const cols=[['country','Country'],['name','Item'],['cost','Buy',fmt$],['mv','Value',fmt$],['qty','Stock now',fmtN],['at_arrival','At landing',v=>v==null?'–':fmtN(Math.max(v,0))],['trip','Profit/trip',fmt$],['need_cash','Needs cash',fmt$],['mins','Round trip',null],['hr','Per hour',fmt$]];
   const rows=[...TRV].sort((a,b)=>{const x=a[TRVSORT.k],y=b[TRVSORT.k];return (typeof x==='string'?String(x).localeCompare(y):((x??-1e18)-(y??-1e18)))*TRVSORT.d});
   $('trvTbl').innerHTML='<tr>'+cols.map(([k,n])=>`<th class="${k==='country'||k==='name'?'':'n'}" data-k="${k}" style="cursor:pointer">${n}${TRVSORT.k===k?(TRVSORT.d>0?' ▲':' ▼'):''}</th>`).join('')+'</tr>'+
