@@ -91,7 +91,9 @@ svg{display:block;width:100%}
   <button class="pri" id="travelBtn">Load abroad prices</button> <span class="mut" id="travelStatus"></span>
   <div id="trvPick" style="margin-top:12px"></div></div>
   <div class="card" style="margin-top:12px"><h2>Other doable runs</h2>
-  <p class="mut">Only runs you can afford now, with enough stock for your capacity, that make a profit. Click a column to sort.</p>
+  <p class="mut">Rule of thumb: while you're awake and can fly again, pick by <b>profit per hour</b>. For the last flight before sleep, pick by <b>profit per trip</b>.</p>
+  <p><button id="trvByHr" class="pri">Best per hour</button> <button id="trvByTrip">Best per trip</button></p>
+  <label><span><input type="checkbox" id="trvFits"> Only runs back before bed</span></label>
   <label><span><input type="checkbox" id="trvAll"> Show everything, including sold out, unaffordable and loss-making</span></label>
   <div class="scroll" style="margin-top:8px"><table id="trvTbl"></table></div></div>
 </section>
@@ -432,7 +434,8 @@ function renderTravel(){
   $('trvPick').innerHTML=h;
   const all=$('trvAll').checked,hasArr=TRV.some(r=>r.at_arrival!=null);
   const cols=[['country','Country'],['name','Item'],['trip','Profit/trip',fmt$],['hr','Per hour',fmt$],['mins','Round trip'],['need_cash','Cash needed',fmt$],['qty','Stock',fmtN],...(hasArr?[['at_arrival','At landing',v=>v==null?'–':fmtN(Math.max(v,0))]]:[])];
-  const rows=(all?[...TRV]:D).sort((a,b)=>{const x=a[TRVSORT.k],y=b[TRVSORT.k];return (typeof x==='string'?String(x).localeCompare(y):((x??-1e18)-(y??-1e18)))*TRVSORT.d}).slice(0,all?400:25);
+  $('trvByHr').className=TRVSORT.k==='hr'?'pri':'';$('trvByTrip').className=TRVSORT.k==='trip'?'pri':'';
+  const rows=(all?[...TRV]:D).filter(r=>!$('trvFits').checked||r.mins<=hrs*60).sort((a,b)=>{const x=a[TRVSORT.k],y=b[TRVSORT.k];return (typeof x==='string'?String(x).localeCompare(y):((x??-1e18)-(y??-1e18)))*TRVSORT.d}).slice(0,all?400:25);
   $('trvTbl').innerHTML='<tr>'+cols.map(([k,n])=>`<th class="${k==='country'||k==='name'?'':'n'}" data-k="${k}" style="cursor:pointer">${n}${TRVSORT.k===k?(TRVSORT.d>0?' ▲':' ▼'):''}</th>`).join('')+'</tr>'+
   rows.map(r=>`<tr style="${doable(r)?'':'opacity:.5'}">${cols.map(([k,,f])=>{const v=r[k];
     if(k==='name')return `<td>${esc(v)}${r.risk!=='ok'?` <span class="mut">(${esc(r.risk)})</span>`:''}</td>`;if(k==='country')return `<td>${esc(v)}</td>`;
@@ -443,7 +446,8 @@ function renderTravel(){
     return `<td class="n">${f?f(v):esc(v)}</td>`}).join('')}</tr>`).join('')+(!all&&D.length>25?`<tr><td colspan="${cols.length}" class="mut">${D.length-25} more doable runs; sort by a column to see them.</td></tr>`:'');
 }
 $('trvTbl').addEventListener('click',e=>{const k=e.target.closest('th')?.dataset.k;if(!k)return;TRVSORT=TRVSORT.k===k?{k,d:-TRVSORT.d}:{k,d:(k==='country'||k==='name')?1:-1};renderTravel()});
-for(const id of ['trvHours','trvAll','trvCash'])$(id).addEventListener('input',renderTravel);
+$('trvByHr').addEventListener('click',()=>{TRVSORT={k:'hr',d:-1};renderTravel()});$('trvByTrip').addEventListener('click',()=>{TRVSORT={k:'trip',d:-1};renderTravel()});
+for(const id of ['trvHours','trvAll','trvCash','trvFits'])$(id).addEventListener('input',renderTravel);
 
 /* ---------- settings ---------- */
 const TKEYS=['nerve_day','energy_day','xanax_day','travel_profit_day'];
