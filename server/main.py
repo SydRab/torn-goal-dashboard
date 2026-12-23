@@ -43,6 +43,12 @@ DEFAULT_CFG = {
     "deal_pct": 8,
     "min_qty": 10,        # buy alert only when at least this many units sit near the lowest price
     "sell_list": [],      # items you hold and want a sell-high alert for
+    # goals scorecard: daily targets per IST day, plus dated goals as "<what> <target> by YYYY-MM-DD"
+    "targets": {"nerve_day": 125, "energy_day": 400, "xanax_day": 1, "travel_profit_day": 1500000},
+    "dated_goals": ["total stats 3700 by 2027-01-06", "shoplifting skill 25 by 2027-01-06"],
+    "goal_check_ist": "21:00",   # evening Telegram: what's still behind today
+    "bedtime_ist": "23:30",      # reminder to start the overnight flight
+    "overnight_trip": "UAE",
     "market_every_min": 30,
     "watchlist": ["Xanax", "Ecstasy", "Lollipop", "Box of Chocolates", "Bag of Bon Bons", "Energy Drink",
                   "Camel Plushie", "Panda Plushie", "Lion Plushie", "Dahlia", "Orchid", "Ceibo Flower", "Edelweiss"],
@@ -131,7 +137,10 @@ def money(n):
 
 
 def get_cfg():
-    return {**DEFAULT_CFG, **gcs_get("config.json", {})}
+    saved = gcs_get("config.json", {})
+    cfg = {**DEFAULT_CFG, **saved}
+    cfg["targets"] = {**DEFAULT_CFG["targets"], **(saved.get("targets") or {})}
+    return cfg
 
 
 def telegram(text):
@@ -220,6 +229,143 @@ def scan_market(cfg):
     return rows
 
 
+def fetch_oc(u):
+    """Your current organized crime (Torn API v2). None if the key can't read it."""
+    try:
+        d = torn("https://api.torn.com/v2/user/organizedcrime")
+    except Exception as e:
+        print("oc:", e)
+        return None
+    oc = d.get("organizedCrime") or d.get("organized_crime")
+    if not oc:
+        return {"in_oc": False}
+    me = u.get("player_id")
+    slot = {}
+    for sl in oc.get("slots") or []:
+        uid = sl.get("user_id") or (sl.get("user") or {}).get("id")
+        if me and uid == me:
+            slot = sl
+    return {"in_oc": True, "oc_id": to_int(oc.get("id")), "name": oc.get("name"), "difficulty": to_int(oc.get("difficulty")),
+            "status": oc.get("status"), "ready_at": to_int(oc.get("ready_at")), "position": slot.get("position"),
+            "pass_rate": to_int(slot.get("checkpoint_pass_rate") or slot.get("success_chance"))}
+
+
+def log_oc(state, oc):
+    if oc is None:
+        return
+    key = json.dumps([oc.get(k) for k in ("in_oc", "oc_id", "status", "position", "pass_rate")])
+    if state.get("oc_key") == key:
+        return
+    row = {"ts": now_iso(), **{k: oc.get(k) for k in ("in_oc", "oc_id", "name", "difficulty", "status", "position", "pass_rate")},
+           "ready_at": now_iso(oc["ready_at"]) if oc.get("ready_at") else None}
+    bq_load("oc_status", [row])
+    state["oc_key"] = key
+
+
+IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+GOAL_RE = re.compile(r"^\s*(.+?)\s+([\d,.]+)\s*([kmb])?\s+by\s+(\d{4}-\d{2}-\d{2})\s*$", re.I)
+STAT_COLS = {"total stats": "total", "stats": "total", "total": "total", "strength": "strength", "defense": "defense",
+             "defence": "defense", "speed": "speed", "dexterity": "dexterity", "level": "level", "nerve": "nerve_max",
+             "max nerve": "nerve_max", "nnb": "nerve_max"}
+
+
+def goals_payload(cfg):
+    """Targets vs actuals: daily rows from goals_daily, dated goals with pace and projection."""
+    def load():
+        days = bq_query(f"SELECT * FROM `{PROJECT}.{DATASET}.goals_daily` WHERE day >= DATE_SUB(CURRENT_DATE('Asia/Kolkata'), INTERVAL 13 DAY) ORDER BY day")
+        snap = bq_query(f"""SELECT
+            ARRAY_AGG(STRUCT(ts, total, strength, defense, speed, dexterity, level, nerve_max) ORDER BY ts DESC LIMIT 1)[OFFSET(0)] cur,
+            ARRAY_AGG(STRUCT(ts, total, strength, defense, speed, dexterity, level, nerve_max)
+                      ORDER BY ABS(TIMESTAMP_DIFF(ts, TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY), SECOND)) LIMIT 1)[OFFSET(0)] old
+            FROM `{PROJECT}.{DATASET}.snapshots` WHERE ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 8 DAY)""")
+        skills = bq_query(f"SELECT crime, skill, skill_7d_ago FROM `{PROJECT}.{DATASET}.crime_skills` ORDER BY skill DESC")
+        for d in days:
+            d["day"] = d["day"].isoformat()
+        return days, (snap[0] if snap else {}), skills
+    days, snap, skills = cached("goals", 300, load)
+    today = datetime.datetime.now(IST).date()
+    dated = []
+    for line in cfg.get("dated_goals") or []:
+        m = GOAL_RE.match(str(line))
+        if not m:
+            dated.append({"label": str(line), "error": "Write it as: <what> <number> by YYYY-MM-DD"})
+            continue
+        what, num, mult, by = m.group(1).strip().lower(), m.group(2), (m.group(3) or "").lower(), m.group(4)
+        target = float(num.replace(",", "")) * {"k": 1e3, "m": 1e6, "b": 1e9}.get(mult, 1)
+        cur = pace = None
+        if what in STAT_COLS and snap.get("cur"):
+            col = STAT_COLS[what]
+            c, o = snap["cur"], snap.get("old") or snap["cur"]
+            cur = c.get(col)
+            span = max((c["ts"] - o["ts"]).total_seconds() / 86400, 0)
+            pace = (cur - (o.get(col) or 0)) / span if span >= 0.5 and cur is not None else None
+        else:
+            crime = re.sub(r"\s*skill$", "", what)
+            for sk in skills:
+                if sk["crime"] == crime:
+                    cur, pace = sk["skill"], (sk["skill"] - sk["skill_7d_ago"]) / 7
+        days_left = (datetime.date.fromisoformat(by) - today).days
+        row = {"label": str(line).strip(), "what": what, "target": target, "by": by, "days_left": days_left,
+               "current": cur, "pace": pace}
+        if cur is None:
+            row["error"] = "No data for this yet (check the spelling)"
+        else:
+            row["need_per_day"] = (target - cur) / days_left if days_left > 0 else None
+            row["projected"] = cur + pace * max(days_left, 0) if pace is not None else None
+            row["on_track"] = cur >= target or (row["projected"] is not None and row["projected"] >= target)
+        dated.append(row)
+    return {"targets": cfg["targets"], "days": days, "dated": dated, "skills": skills}
+
+
+def behind_today(cfg):
+    g = goals_payload(cfg)
+    t, today = g["targets"], (g["days"][-1] if g["days"] else {})
+    rows = [("Nerve", today.get("nerve", 0), t.get("nerve_day"), "{:,.0f}"),
+            ("Energy trained", today.get("energy", 0), t.get("energy_day"), "{:,.0f}"),
+            ("Xanax", today.get("xanax", 0), t.get("xanax_day"), "{:,.0f}"),
+            ("Travel profit", today.get("travel_profit", 0), t.get("travel_profit_day"), "${:,.0f}")]
+    return [(n, a, tg, fm) for n, a, tg, fm in rows if tg and a < tg], g
+
+
+def at_ist(hhmm, window_min):
+    try:
+        h, m = (int(x) for x in str(hhmm).split(":"))
+    except ValueError:
+        return False
+    now = datetime.datetime.now(IST)
+    start = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    return start <= now < start + datetime.timedelta(minutes=window_min)
+
+
+def timed_reminders(state, cfg, u, oc):
+    """Once-a-day reminders at your IST times, plus a 6-hourly nag while you're not in an OC."""
+    sent, now, day = 0, time.time(), datetime.datetime.now(IST).date().isoformat()
+    r = state.setdefault("reminders", {})
+    if at_ist(cfg.get("goal_check_ist", "21:00"), 180) and r.get("goal_check") != day:
+        behind, _ = behind_today(cfg)
+        if behind:
+            telegram("Goal check, still behind today:\n" + "\n".join(
+                f"{n}: {fm.format(a)} of {fm.format(tg)}" for n, a, tg, fm in behind))
+        else:
+            telegram("Goal check: every daily target is hit today.")
+        r["goal_check"], sent = day, sent + 1
+    flying = (u.get("travel", {}).get("time_left") or 0) > 0
+    if at_ist(cfg.get("bedtime_ist", "23:30"), 90) and r.get("bedtime") != day:
+        if not flying:
+            telegram(f"Bedtime: start the overnight {cfg.get('overnight_trip', 'UAE')} trip before you sleep, "
+                     "and put spare cash in the vault.")
+            sent += 1
+        r["bedtime"] = day
+    if oc is not None and oc.get("in_oc"):
+        r["no_oc"] = 0
+    elif oc is not None and now - r.get("no_oc", 0) >= 6 * 3600:
+        if r.get("no_oc"):  # the first one is sent by the normal alert on change
+            telegram(MESSAGES["no_oc"])
+            sent += 1
+        r["no_oc"] = now
+    return sent
+
+
 def market_alerts(state, cfg, now):
     """Telegram when an item ENTERS its buy or sell band (not every scan it stays there); 6 h cooldown per item."""
     seen, prev = state.setdefault("mkt_seen", {}), state.get("mkt_sig", {})
@@ -261,14 +407,17 @@ def snapshot_row(u):
     }
 
 
-def flags(u, cfg):
+def flags(u, cfg, oc=None):
     b, cd, tr = u.get("bars", {}), u.get("cooldowns", {}), u.get("travel", {})
+    in_torn = (tr.get("time_left") or 0) == 0 and tr.get("destination", "Torn") in ("Torn", "Torn City", None)
     cb = u.get("city_bank") or {}
     f = {}
     if "energy" in b:
         f["energy"] = b["energy"]["current"] >= b["energy"]["maximum"]
     if "nerve" in b:
-        f["nerve"] = b["nerve"]["current"] >= b["nerve"]["maximum"]
+        f["nerve"] = b["nerve"]["current"] >= b["nerve"]["maximum"] and in_torn
+    if "energy" in b:
+        f["energy_soon"] = 0 < (b["energy"].get("fulltime") or 0) <= 1800
     if "happy" in b:
         f["happy"] = b["happy"]["current"] > b["happy"]["maximum"]
     f["booster"] = cd.get("booster", 0) == 0
@@ -278,6 +427,10 @@ def flags(u, cfg):
     f["flying"] = (tr.get("time_left") or 0) > 0  # "landed" = flying -> not flying, worked out in task_track
     f["bank"] = (not cb.get("amount")) or cb.get("time_left", 0) == 0
     f["cash"] = (u.get("money_onhand") or 0) > cfg["cash_max"]
+    if oc is not None:
+        f["no_oc"] = not oc.get("in_oc")
+        ra = oc.get("ready_at") or 0
+        f["oc_soon"] = bool(oc.get("in_oc")) and 0 < ra - time.time() <= 3600
     return f
 
 
@@ -288,7 +441,10 @@ MESSAGES = {
     "booster": "Booster cooldown is clear.",
     "drug": "Drug cooldown is clear.",
     "edu": "No course running. Enroll in the next one.",
-    "landed": "Your flight has landed.",
+    "landed": "Your flight has landed. Spend nerve, train, restock and fly again.",
+    "energy_soon": "Energy is full in under 30 minutes. Plan your gym session.",
+    "no_oc": "You're not in an organized crime. Join one on the faction OC page.",
+    "oc_soon": "Your OC is ready within the hour. Stay in Torn, don't fly.",
     "bank": "City Bank investment is free. Reinvest.",
     "cash": "Cash on hand can be mugged. Move it to the faction vault.",
 }
@@ -383,12 +539,34 @@ def sync_item_values(state):
 
 
 # ---------------------------------------------------------------- daily insight report (Telegram)
-REPORT_V = 1  # bump to send one report right after a deploy
+REPORT_V = 2  # bump to send one report right after a deploy
 T = f"`{PROJECT}.{DATASET}"
 
 
 def build_report():
     lines = ["Torn daily insights"]
+
+    try:
+        g = goals_payload(get_cfg())
+        t = g["targets"]
+        y = g["days"][-2] if len(g["days"]) >= 2 else None
+        if y:
+            def mark(a, tg):
+                return "OK" if tg and a >= tg else "MISS"
+            lines += ["", f"YESTERDAY vs TARGETS ({y['day']})",
+                      f"{mark(y['nerve'], t['nerve_day'])} nerve {y['nerve']:,.0f}/{t['nerve_day']:,.0f}",
+                      f"{mark(y['energy'], t['energy_day'])} energy trained {y['energy']:,.0f}/{t['energy_day']:,.0f}",
+                      f"{mark(y['xanax'], t['xanax_day'])} xanax {y['xanax']}/{t['xanax_day']:g}",
+                      f"{mark(y['travel_profit'], t['travel_profit_day'])} travel profit ${y['travel_profit']:,.0f}/${t['travel_profit_day']:,.0f}"]
+        dg = [d for d in g["dated"] if not d.get("error")]
+        if dg:
+            lines += ["", "DATED GOALS"]
+            for d in dg:
+                proj = f", on pace for {d['projected']:,.0f}" if d.get("projected") is not None else ""
+                need = f", need {d['need_per_day']:,.1f}/day" if d.get("need_per_day") and d["need_per_day"] > 0 else ""
+                lines.append(f"{'ON TRACK' if d['on_track'] else 'BEHIND'}: {d['label']} (now {d['current']:,.0f}{need}{proj})")
+    except Exception as e:
+        print("report goals:", e)
 
     w = bq_query(f"""SELECT * FROM {T}.wasted_regen` WHERE hours_tracked >= 1
                      ORDER BY day DESC LIMIT 2""")
@@ -656,12 +834,38 @@ def api_config():
             cfg["min_qty"] = max(1, int(float(body["min_qty"])))
         except (TypeError, ValueError):
             pass
+    if isinstance(body.get("targets"), dict):
+        for k in DEFAULT_CFG["targets"]:
+            if k in body["targets"]:
+                try:
+                    cfg["targets"][k] = max(0.0, float(body["targets"][k]))
+                except (TypeError, ValueError):
+                    pass
+    if isinstance(body.get("dated_goals"), list):
+        cfg["dated_goals"] = [str(x).strip()[:80] for x in body["dated_goals"] if str(x).strip()][:20]
+    for k in ("goal_check_ist", "bedtime_ist"):
+        if re.fullmatch(r"\d{1,2}:\d{2}", str(body.get(k, ""))):
+            cfg[k] = body[k]
+    if body.get("overnight_trip"):
+        cfg["overnight_trip"] = str(body["overnight_trip"])[:30]
     if isinstance(body.get("sell_list"), list):
         cfg["sell_list"] = [str(x).strip()[:60] for x in body["sell_list"] if str(x).strip()][:40]
     if isinstance(body.get("watchlist"), list):
         cfg["watchlist"] = [str(x).strip()[:60] for x in body["watchlist"] if str(x).strip()][:40]
     gcs_put("config.json", cfg)
     return jsonify(config=cfg)
+
+
+@app.route("/api/goals", methods=["GET", "OPTIONS"])
+def api_goals():
+    g = guard()
+    if g:
+        return g
+    try:
+        st = gcs_get("state.json", {})
+        return jsonify(goals=goals_payload(get_cfg()), oc=st.get("oc_last"))
+    except Exception as e:
+        return fail(e)
 
 
 @app.route("/api/checklist", methods=["GET", "POST", "OPTIONS"])
@@ -700,8 +904,11 @@ def task_track():
     except Exception as e:
         return fail(e)
     _cache["user"] = (now, u)
+    oc = fetch_oc(u)
+    if oc is not None:
+        state["oc_last"] = oc
 
-    f = flags(u, cfg)
+    f = flags(u, cfg, oc)
     prev = state.get("flags")
     sent = 0
     if prev is not None:
@@ -741,6 +948,14 @@ def task_track():
         sync_personalstats(state)
     except Exception as e:
         errors.append(f"personalstats: {e}")
+    try:
+        log_oc(state, oc)
+    except Exception as e:
+        errors.append(f"oc: {e}")
+    try:
+        sent += timed_reminders(state, cfg, u, oc)
+    except Exception as e:
+        errors.append(f"reminders: {e}")
     log_rows = sync_log(state, budget_s=40)
     try:
         sync_item_values(state)

@@ -57,7 +57,8 @@ svg{display:block;width:100%}
 </section>
 
 <section id="goals">
-  <div class="grid" id="goalCards"></div>
+  <div class="card"><h2>Scorecard</h2><p class="mut">Daily targets per IST day and dated goals, from your event log and snapshots. Change the targets in Settings → Goals. Travel profit counts abroad purchases at market value minus cost and fees, so it's profit on paper until you sell.</p><div id="scorecard" class="mut">Loading…</div></div>
+  <div class="grid" id="goalCards" style="margin-top:12px"></div>
   <div class="card" style="margin-top:12px"><h2>Battle stats history</h2><p class="mut">Daily, from BigQuery. The tracker saves a snapshot every 5 minutes, and the chart uses the last one of each day (TCT).</p><svg id="chart" height="180"></svg></div>
   <div class="card" style="margin-top:12px"><h2>Crime skills (typed in by you)</h2><p class="mut">The API doesn't give clean Crimes 2.0 skill levels, so update these yourself. The recommendations use them.</p><div class="scroll"><table id="crimeTbl"></table></div></div>
 </section>
@@ -108,6 +109,17 @@ svg{display:block;width:100%}
     <label><span><input type="checkbox" id="c_using_xanax"> Alert when the drug cooldown clears (I'm using Xanax)</span></label>
     <label>Buy list: items you use and want cheap (one per line)<textarea id="c_watchlist"></textarea></label>
     <label>Sell list: items you hold and want to sell high (one per line)<textarea id="c_sell_list"></textarea></label>
+  </div>
+  <h3 style="margin-top:14px">Goals and reminders</h3>
+  <div class="form">
+    <label>Nerve to spend per day<input id="t_nerve_day" type="number"></label>
+    <label>Energy to train per day<input id="t_energy_day" type="number"></label>
+    <label>Xanax per day<input id="t_xanax_day" type="number"></label>
+    <label>Travel profit per day ($)<input id="t_travel_profit_day" type="number"></label>
+    <label>Dated goals, one per line, like "total stats 3700 by 2027-01-06" or "shoplifting skill 25 by 2027-01-06"<textarea id="c_dated_goals"></textarea></label>
+    <label>Evening goal check (IST, HH:MM)<input id="c_goal_check_ist"></label>
+    <label>Bedtime flight reminder (IST, HH:MM)<input id="c_bedtime_ist"></label>
+    <label>Overnight trip destination<input id="c_overnight_trip"></label>
   </div>
   <p><button class="pri" id="saveCfgBtn">Save tracker settings</button> <span class="mut" id="cfgMsg"></span></p>
   </div>
@@ -167,13 +179,15 @@ async function refreshLive(){const d=await api('/api/live');U=d.user;U._t=d.fetc
 async function refreshHistory(){try{HISTORY=(await api('/api/history?days=180')).history||{}}catch(e){console.log(e)}}
 async function refreshMarket(){try{MKT=(await api('/api/market')).market||[];$('scanStatus').textContent=MKT.length?'Last tracker scan '+new Date(Math.max(...MKT.map(m=>Date.parse(m.ts)))).toLocaleTimeString():'No scans saved yet'}catch(e){$('scanStatus').textContent=e.message}}
 async function loadChecks(){try{const srv=(await api('/api/checklist')).checklist||{};const c={};for(const k of Object.keys(srv))if(k>=tct())c[k]=srv[k];LS.set('check',c)}catch(e){console.log(e)}}
+let GOALS=null,OC=null;
+async function refreshGoals(){try{const d=await api('/api/goals');GOALS=d.goals;OC=d.oc}catch(e){console.log(e)}}
 async function loadConfig(){try{C={...C,...(await api('/api/config')).config};fillCfg()}catch(e){console.log(e)}}
 let lastSlow=0;
 async function refreshAll(force){
   if(!server||!pw){setStatus('Connect in Settings','warn');render();return}
   try{
     setStatus('Refreshing…');await Promise.all([refreshLive(),loadChecks()]);
-    if(force||Date.now()-lastSlow>5*60000){lastSlow=Date.now();await Promise.all([refreshHistory(),refreshMarket(),loadConfig()])}
+    if(force||Date.now()-lastSlow>5*60000){lastSlow=Date.now();await Promise.all([refreshHistory(),refreshMarket(),loadConfig(),refreshGoals()])}
     setStatus('Live · '+new Date().toLocaleTimeString(),'good');
   }catch(e){setStatus(e.message,'bad')}
   render();checkAlerts();
@@ -282,7 +296,22 @@ function render(){
   renderGoals();renderMoney();renderStocks();
 }
 
+function renderScorecard(){
+  if(!GOALS){$('scorecard').textContent='No goal data yet. It loads with the next refresh after the server update.';return}
+  const t=GOALS.targets,days=GOALS.days||[],today=days[days.length-1]||{};
+  const M=[['Nerve spent','nerve','nerve_day',fmtN],['Energy trained','energy','energy_day',fmtN],['Xanax','xanax','xanax_day',fmtN],['Travel profit','travel_profit','travel_profit_day',fmt$]];
+  const cell=(a,tg)=>tg?`<td class="n ${a>=tg?'good':'bad'}">${a>=tg?'✓':'✗'}</td>`:'<td class="n mut">–</td>';
+  const last7=days.slice(-8,-1);
+  let h=`<div class="grid">`+M.map(([n,k,tk,f])=>`<div><div class="row"><span>${n} today</span><b>${f(today[k]||0)} / ${f(t[tk])}</b></div>${bar(Math.max(today[k]||0,0),t[tk]||1,(today[k]||0)>=t[tk]?'var(--acc)':'')}</div>`).join('')+`</div>`;
+  h+=`<div class="scroll" style="margin-top:10px"><table><tr><th>Last 7 days</th>${last7.map(d=>`<th class="n">${d.day.slice(5)}</th>`).join('')}<th class="n">Hit</th></tr>`+
+    M.map(([n,k,tk])=>`<tr><td>${n}</td>${last7.map(d=>cell(d[k],t[tk])).join('')}<td class="n">${last7.filter(d=>t[tk]&&d[k]>=t[tk]).length}/${last7.length}</td></tr>`).join('')+`</table></div>`;
+  h+=`<h3 style="margin-top:12px">Dated goals</h3>`+(GOALS.dated||[]).map(d=>d.error?`<div class="row"><span>${esc(d.label)}</span><span class="bad">${esc(d.error)}</span></div>`:
+    `<div class="row"><span>${esc(d.label)} <span class="pill ${d.on_track?'good':'warn'}">${d.on_track?'on track':'behind'}</span></span><b>${fmtN(d.current)} / ${fmtN(d.target)}</b></div>${bar(d.current,d.target)}<div class="mut">${d.days_left} days left · need ${d.need_per_day>0?d.need_per_day.toFixed(1):'0'}/day · your 7-day pace ${d.pace!=null?d.pace.toFixed(1):'–'}/day${d.projected!=null?` → about ${fmtN(d.projected)} by ${d.by}`:''}</div>`).join('');
+  const oc=OC;h+=`<h3 style="margin-top:12px">Organized crime</h3><div class="mut">${!oc?'Not readable yet.':oc.in_oc?`In <b>${esc(oc.name||'an OC')}</b>${oc.position?' as '+esc(oc.position):''}${oc.pass_rate!=null?` · your pass rate ${oc.pass_rate}%`:''} · ${esc(oc.status||'')}${oc.ready_at?' · ready '+new Date(oc.ready_at*1000).toLocaleString():''}`:'<span class="bad">Not in an OC.</span> Join one: OCs are your crime experience.'}</div>`;
+  $('scorecard').innerHTML=h;
+}
 function renderGoals(){
+  renderScorecard();
   const st=stats(),r=rate('total');
   const statRows=Object.entries(st.s).map(([k,v])=>`<div class="row"><span>${k}${k===st.low?' <span class="pill warn">lowest</span>':''}</span><b>${fmtN(v)}</b></div>${bar(v,Math.max(...Object.values(st.s))||1)}`).join('');
   const eta=(cur,goal,rt)=>cur>=goal?'<span class="good">reached</span>':rt>0?`≈ ${Math.ceil((goal-cur)/rt)} days at ${fmtN(rt)}/day`:'needs a few days of history';
@@ -370,7 +399,10 @@ function renderTravel(){
 }
 
 /* ---------- settings ---------- */
+const TKEYS=['nerve_day','energy_day','xanax_day','travel_profit_day'];
 function fillCfg(){
+  const t=C.targets||{};for(const k of TKEYS)$('t_'+k).value=t[k]??'';
+  $('c_dated_goals').value=(C.dated_goals||[]).join('\n');for(const k of ['goal_check_ist','bedtime_ist','overnight_trip'])$('c_'+k).value=C[k]||'';
   for(const k of ['cash_max','fee_pct','min_qty','market_every_min'])$('c_'+k).value=C[k];$('c_sell_list').value=(C.sell_list||[]).join('\n');
   $('c_using_xanax').checked=!!C.using_xanax;$('c_watchlist').value=(C.watchlist||[]).join('\n');
 }
@@ -389,8 +421,11 @@ $('connectBtn').addEventListener('click',async()=>{
 $('saveCfgBtn').addEventListener('click',async()=>{
   const body={using_xanax:$('c_using_xanax').checked,watchlist:$('c_watchlist').value.split('\n').map(s=>s.trim()).filter(Boolean),sell_list:$('c_sell_list').value.split('\n').map(s=>s.trim()).filter(Boolean)};
   for(const k of ['cash_max','fee_pct','min_qty','market_every_min'])body[k]=+$('c_'+k).value;
+  body.targets={};for(const k of TKEYS)body.targets[k]=+$('t_'+k).value;
+  body.dated_goals=$('c_dated_goals').value.split('\n').map(s=>s.trim()).filter(Boolean);
+  for(const k of ['goal_check_ist','bedtime_ist','overnight_trip'])body[k]=$('c_'+k).value.trim();
   $('cfgMsg').textContent='Saving…';
-  try{C={...C,...(await api('/api/config',{method:'POST',body})).config};fillCfg();$('cfgMsg').textContent='Saved on the server.';render()}
+  try{C={...C,...(await api('/api/config',{method:'POST',body})).config};fillCfg();$('cfgMsg').textContent='Saved on the server.';await refreshGoals();render()}
   catch(e){$('cfgMsg').textContent=e.message}
 });
 $('saveBtn').addEventListener('click',()=>{

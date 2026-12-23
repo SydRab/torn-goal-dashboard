@@ -27,3 +27,7 @@ Change a secret later: `RESET_SECRETS=1 bash deploy.sh`
 | `market_edge` | one item market trade | your price vs market value |
 
 The tracker also loads `item_values` (every item's market value, daily) and sends a **daily insight report to Telegram** on the first run after 00:00 TCT (05:30 IST).
+
+## Goals scorecard and reminders
+
+Targets live in `config.json` (Settings → Goals and reminders): daily nerve, energy, Xanax and travel profit, plus dated goals written as `<what> <number> by YYYY-MM-DD` (`total stats`, a battle stat, `level`, `nerve`, or `<crime> skill`). `goals_daily` and `crime_skills` views supply actuals; `/api/goals` adds pace and projection. Reminders: energy full in 30 min, nerve full while in Torn, landed, not in an OC (every 6 h), OC ready within the hour, evening goal check and a bedtime overnight-flight nudge at your IST times. OC status changes are logged to `oc_status`.

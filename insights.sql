@@ -175,3 +175,48 @@ SELECT r.item_id, ANY_VALUE(r.item) item, COUNT(*) n,
   IF(TIMESTAMP_DIFF(MAX(r.ts), MIN(r.ts), HOUR) >= 72, ANY_VALUE(c.cheap_hour), NULL) cheap_hour
 FROM r LEFT JOIN cheap c USING (item_id)
 GROUP BY r.item_id;
+
+-- GOALS: daily actuals per IST day, compared with targets by the server (targets live in config.json, editable).
+-- travel_profit = abroad purchases at that day's market value minus what you paid, minus travel fees (profit on paper until sold).
+CREATE OR REPLACE VIEW `torn-tracker-518400.torn.goals_daily` AS
+WITH days AS (
+  SELECT day FROM UNNEST(GENERATE_DATE_ARRAY(DATE_SUB(CURRENT_DATE('Asia/Kolkata'), INTERVAL 30 DAY), CURRENT_DATE('Asia/Kolkata'))) day
+), c_nerve AS (
+  SELECT DATE(ts, 'Asia/Kolkata') day, SUM(nerve) nerve FROM `torn-tracker-518400.torn.crime_attempts` GROUP BY 1
+), c_gym AS (
+  SELECT DATE(ts, 'Asia/Kolkata') day, SUM(energy) energy, ROUND(SUM(gain), 1) stats_gained FROM `torn-tracker-518400.torn.gym_sessions` GROUP BY 1
+), c_xan AS (
+  SELECT DATE(ts, 'Asia/Kolkata') day, COUNT(*) xanax FROM `torn-tracker-518400.torn.log_clean` WHERE title = 'Item use xanax' GROUP BY 1
+), c_buys AS (
+  SELECT DATE(b.ts, 'Asia/Kolkata') day,
+    SUM(CAST(JSON_VALUE(b.data, '$.quantity') AS INT64) * (COALESCE(d.market_value, l.market_value) - CAST(JSON_VALUE(b.data, '$.cost_each') AS INT64))) gross,
+    SUM(CAST(JSON_VALUE(b.data, '$.cost_total') AS INT64)) spent
+  FROM `torn-tracker-518400.torn.log_clean` b
+  LEFT JOIN `torn-tracker-518400.torn.item_values` d ON d.item_id = CAST(JSON_VALUE(b.data, '$.item') AS INT64) AND d.day = DATE(b.ts)
+  LEFT JOIN `torn-tracker-518400.torn.item_value_latest` l ON l.item_id = CAST(JSON_VALUE(b.data, '$.item') AS INT64)
+  WHERE b.title = 'Item abroad buy' GROUP BY 1
+), c_fees AS (
+  SELECT DATE(ts, 'Asia/Kolkata') day, SUM(CAST(JSON_VALUE(data, '$.cost') AS INT64)) fee, COUNTIF(TRUE) trips
+  FROM `torn-tracker-518400.torn.log_clean` WHERE title = 'Travel fee' GROUP BY 1
+)
+SELECT day, IFNULL(nerve, 0) nerve, IFNULL(energy, 0) energy, IFNULL(stats_gained, 0) stats_gained, IFNULL(xanax, 0) xanax,
+  IFNULL(gross, 0) - IFNULL(fee, 0) travel_profit, IFNULL(trips, 0) trips, IFNULL(spent, 0) travel_spent
+FROM days LEFT JOIN c_nerve USING (day) LEFT JOIN c_gym USING (day) LEFT JOIN c_xan USING (day)
+LEFT JOIN c_buys USING (day) LEFT JOIN c_fees USING (day);
+
+-- Current crime skill per crime (last level change in the log) and its level 7 days ago, for pace.
+CREATE OR REPLACE VIEW `torn-tracker-518400.torn.crime_skills` AS
+WITH e AS (
+  SELECT ts, JSON_VALUE(data, '$.crime') crime, CAST(JSON_VALUE(data, '$.skill_level') AS INT64) lvl
+  FROM `torn-tracker-518400.torn.log_clean` WHERE title LIKE 'Crime skill level%'
+)
+SELECT crime, ARRAY_AGG(lvl ORDER BY ts DESC LIMIT 1)[OFFSET(0)] skill,
+  IFNULL(ARRAY_AGG(IF(ts <= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY), lvl, NULL) IGNORE NULLS ORDER BY ts DESC LIMIT 1)[SAFE_OFFSET(0)], 1) skill_7d_ago,
+  MAX(ts) last_change
+FROM e GROUP BY crime;
+
+-- OC status history (written by the tracker when it changes).
+CREATE TABLE IF NOT EXISTS `torn-tracker-518400.torn.oc_status` (
+  ts TIMESTAMP, in_oc BOOL, oc_id INT64, name STRING, difficulty INT64, status STRING,
+  ready_at TIMESTAMP, position STRING, pass_rate INT64)
+PARTITION BY DATE(ts);
