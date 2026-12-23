@@ -419,9 +419,17 @@ function renderTravel(){
   const on=(h)=>D.filter(r=>r.mins>h*60&&r.one_way+15<=h*60).map(r=>({r,kind:'overnight',runs:1,value:r.trip,wait:h*60-r.one_way-15}));
   const opts=[...rt,...on(hrs)].sort((a,b)=>b.value-a.value);
   const leaveIn=o=>o.kind==='overnight'?Math.max(0,o.wait):0;
+  const feeP=(C.fee_pct??5)/100;
+  const breakdown=r=>{const lot=r.cost*cap,gross=r.mv*cap,fee=gross*feeP;return `<table style="margin-top:6px;max-width:520px">
+    <tr><td>Buy price each × ${cap}</td><td class="n">${fmt$(r.cost)} × ${cap}</td><td class="n">${fmt$(lot)}</td></tr>
+    <tr><td>Ticket${r.ticket_est?' (estimate)':''}</td><td></td><td class="n">${fmt$(r.ticket)}</td></tr>
+    <tr><td><b>Cash to carry</b></td><td></td><td class="n"><b>${fmt$(lot+r.ticket)}</b></td></tr>
+    <tr><td>Sale value each × ${cap} (Torn market value)</td><td class="n">${fmt$(r.mv)} × ${cap}</td><td class="n">${fmt$(gross)}</td></tr>
+    <tr><td>Item market fee ${(feeP*100).toFixed(0)}%</td><td></td><td class="n bad">−${fmt$(fee)}</td></tr>
+    <tr><td><b>Profit</b> (sale − fee − items − ticket)</td><td></td><td class="n good"><b>${fmt$(gross-fee-lot-r.ticket)}</b></td></tr></table>`};
   const card=(o,label)=>{const r=o.r,l=leaveIn(o);return `<div class="card" style="background:#20272c;margin-bottom:8px">
     <div class="row"><span><b>${label}: fly to ${esc(r.country)}, buy ${cap} × ${esc(r.name)}</b></span><b class="good">+${fmt$(o.value)}</b></div>
-    <div class="mut">Carry ${fmt$(r.need_cash)} (items + ticket) · leave ${l<5?'<b>now</b>':'by <b>'+clock(l)+'</b> (short runs fit before then)'} · land ${clock(l+r.one_way)} · ${o.kind==='overnight'?'return flies while you sleep, home about '+clock(l+r.mins):'back '+clock(l+r.mins)}${o.runs>1?` · repeat ${o.runs}× before bed (${fmt$(r.trip)} each)`:''}${r.risk==='tight'?' · <span class="warn">stock is tight, check before leaving</span>':''}</div></div>`};
+    <div class="mut">Carry ${fmt$(r.need_cash)} (items + ticket) · leave ${l<5?'<b>now</b>':'by <b>'+clock(l)+'</b> (short runs fit before then)'} · land ${clock(l+r.one_way)} · ${o.kind==='overnight'?'return flies while you sleep, home about '+clock(l+r.mins):'back '+clock(l+r.mins)}${o.runs>1?` · repeat ${o.runs}× before bed (${fmt$(r.trip)} each)`:''}${r.risk==='tight'?' · <span class="warn">stock is tight, check before leaving</span>':''}</div>${breakdown(r)}</div>`};
   let h=`<p class="mut">Capacity ${cap}${TRVMETA.capacity_seen?' (from your log)':''} · cash ${fmt$(cash)} · ${hrs}h until bed</p>`;
   if(!opts.length)h+='<p class="bad">No profitable run fits ${fmt$(cash)} and ${hrs}h. If you have money in the vault or faction, type how much you can take in "Cash you can take".</p>';
   else{
@@ -433,7 +441,7 @@ function renderTravel(){
   }
   $('trvPick').innerHTML=h;
   const all=$('trvAll').checked,hasArr=TRV.some(r=>r.at_arrival!=null);
-  const cols=[['country','Country'],['name','Item'],['trip','Profit/trip',fmt$],['hr','Per hour',fmt$],['mins','Round trip'],['need_cash','Cash needed',fmt$],['qty','Stock',fmtN],...(hasArr?[['at_arrival','At landing',v=>v==null?'–':fmtN(Math.max(v,0))]]:[])];
+  const cols=[['country','Country'],['name','Item'],['cost','Buy each',fmt$],['mv','Value each',fmt$],['trip','Profit/trip',fmt$],['hr','Per hour',fmt$],['mins','Round trip'],['need_cash','Cash needed',fmt$],['qty','Stock',fmtN],...(hasArr?[['at_arrival','At landing',v=>v==null?'–':fmtN(Math.max(v,0))]]:[])];
   $('trvByHr').className=TRVSORT.k==='hr'?'pri':'';$('trvByTrip').className=TRVSORT.k==='trip'?'pri':'';
   const rows=(all?[...TRV]:D).filter(r=>!$('trvFits').checked||r.mins<=hrs*60).sort((a,b)=>{const x=a[TRVSORT.k],y=b[TRVSORT.k];return (typeof x==='string'?String(x).localeCompare(y):((x??-1e18)-(y??-1e18)))*TRVSORT.d}).slice(0,all?400:25);
   $('trvTbl').innerHTML='<tr>'+cols.map(([k,n])=>`<th class="${k==='country'||k==='name'?'':'n'}" data-k="${k}" style="cursor:pointer">${n}${TRVSORT.k===k?(TRVSORT.d>0?' ▲':' ▼'):''}</th>`).join('')+'</tr>'+
