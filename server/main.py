@@ -876,10 +876,14 @@ def api_travel():
                 qty = it.get("quantity") or 0
                 rate = rates.get((code, to_int(it.get("id"))))
                 at_arrival = qty - rate * (one_way + age / 60) if rate is not None else None
-                if rate is not None:
-                    risk = "sold out" if qty <= 0 else "likely gone" if at_arrival < cap else "tight" if at_arrival < cap * 3 else "ok"
+                if qty <= 0:
+                    risk = "sold out"
+                elif qty < cap:
+                    risk = "not enough stock"
+                elif rate is not None:
+                    risk = "likely gone" if at_arrival < cap else "tight" if at_arrival < cap * 3 else "ok"
                 else:
-                    risk = "sold out" if qty <= 0 else "tight" if qty < cap * 5 else "ok"
+                    risk = "tight" if qty < cap * 5 else "ok"
                 each = mv * (1 - fee) - it["cost"]
                 trip = each * cap - ticket
                 mins = one_way + back
