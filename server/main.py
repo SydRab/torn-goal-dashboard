@@ -55,6 +55,9 @@ DEFAULT_CFG = {
 }
 USER_URL = ("https://api.torn.com/user/?selections=profile,bars,cooldowns,travel,money,battlestats,"
             "workstats,education,networth,refills,stocks")
+# code: [name, standard one-way minutes (table), Torn country id, standard ticket $ (table, used until your log has one)]
+FLY_META = {"mex": (2, 6500), "cay": (12, 10000), "can": (9, 9000), "haw": (3, 11000), "uni": (10, 18000),
+            "arg": (7, 21000), "swi": (8, 27000), "jap": (5, 32000), "chi": (6, 35000), "uae": (11, 32000), "sou": (4, 40000)}
 FLY = {"mex": ["Mexico", 26], "cay": ["Cayman Islands", 35], "can": ["Canada", 41], "haw": ["Hawaii", 134],
        "uni": ["United Kingdom", 159], "arg": ["Argentina", 167], "swi": ["Switzerland", 175], "jap": ["Japan", 225],
        "chi": ["China", 242], "uae": ["UAE", 271], "sou": ["South Africa", 297]}
@@ -775,38 +778,94 @@ def api_scan():
         return fail(e)
 
 
+def yata_export():
+    def load():
+        req = urllib.request.Request("https://yata.yt/api/v1/travel/export/", headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.load(r)
+    return cached("yata", 300, load)
+
+
+def record_abroad_stock():
+    """Every market scan: abroad stock -> BigQuery, so sell-out speed per item can be measured."""
+    rows = []
+    for code, o in (yata_export().get("stocks") or {}).items():
+        if code not in FLY:
+            continue
+        upd = now_iso(o["update"]) if o.get("update") else None
+        for it in o.get("stocks") or []:
+            rows.append({"ts": now_iso(), "country": code, "item_id": to_int(it.get("id")), "item": it.get("name"),
+                         "qty": to_int(it.get("quantity")), "cost": to_int(it.get("cost")), "yata_update": upd})
+    bq_load("abroad_stock", rows)
+
+
+def travel_profile():
+    def load():
+        prof = {r["country_id"]: r for r in bq_query(f"SELECT * FROM `{PROJECT}.{DATASET}.travel_profile`")}
+        rates = {(r["country"], r["item_id"]): r["per_min"] or 0 for r in bq_query(
+            f"SELECT country, item_id, per_min, mins FROM `{PROJECT}.{DATASET}.abroad_sell_rate` WHERE mins >= 60")}
+        return prof, rates
+    return cached("travel_profile", 600, load)
+
+
 @app.route("/api/travel", methods=["GET", "OPTIONS"])
 def api_travel():
+    """Ranks abroad runs for YOU: your real flight times and ticket costs, what you can afford,
+    and whether stock is likely to last until you land."""
     g = guard()
     if g:
         return g
     try:
-        cap = float(request.args.get("capacity", 14))
-        speed = float(request.args.get("speed", 1))
         fee = get_cfg()["fee_pct"] / 100
-
-        def yata():
-            req = urllib.request.Request("https://yata.yt/api/v1/travel/export/", headers={"User-Agent": UA})
-            with urllib.request.urlopen(req, timeout=20) as r:
-                return json.load(r)
-        foreign = cached("yata", 300, yata)
-        cat = items()
+        foreign, cat = yata_export(), items()
+        try:
+            prof, rates = travel_profile()
+        except Exception as e:
+            print("travel profile:", e)
+            prof, rates = {}, {}
+        seen_cap = next((p["capacity_seen"] for p in prof.values() if p.get("capacity_seen")), None)
+        cap = int(float(request.args.get("capacity") or seen_cap or 10))
+        cash = to_float(request.args.get("cash"))
+        speed = float(request.args.get("speed") or 1)
+        # personal speed factor: your logged flight time vs the standard table, applied where you haven't flown yet
+        ratios = [p["out_secs"] / 60 / FLY[c][1] for c, (cid, _) in FLY_META.items()
+                  for p in [prof.get(cid)] if p and p.get("out_secs")]
+        factor = sorted(ratios)[len(ratios) // 2] if ratios else 1.0
         out = []
         for code, o in (foreign.get("stocks") or {}).items():
             if code not in FLY:
                 continue
-            mins = FLY[code][1] * speed * 2
+            cid, table_fee = FLY_META[code]
+            p = prof.get(cid) or {}
+            one_way = (p.get("out_secs") / 60) if p.get("out_secs") else FLY[code][1] * factor
+            back = (p.get("back_secs") / 60) if p.get("back_secs") else one_way
+            if speed != 1:  # manual override (airstrip / business class): standard table x multiplier
+                one_way = back = FLY[code][1] * speed
+            ticket = p.get("fee") or table_fee
+            age = time.time() - o["update"] if o.get("update") else 0
             for it in o.get("stocks") or []:
                 mv = (cat.get(str(it.get("id"))) or [None, 0])[1]
-                if not mv or not it.get("quantity"):
+                if not mv:
                     continue
+                qty = it.get("quantity") or 0
+                rate = rates.get((code, to_int(it.get("id"))))
+                at_arrival = qty - rate * (one_way + age / 60) if rate is not None else None
+                if rate is not None:
+                    risk = "sold out" if qty <= 0 else "likely gone" if at_arrival < cap else "tight" if at_arrival < cap * 3 else "ok"
+                else:
+                    risk = "sold out" if qty <= 0 else "tight" if qty < cap * 5 else "ok"
                 each = mv * (1 - fee) - it["cost"]
-                trip = each * cap
-                out.append({"country": FLY[code][0], "name": it.get("name"), "cost": it["cost"], "mv": mv,
-                            "qty": it["quantity"], "trip": trip, "mins": mins, "hr": trip / (mins / 60),
-                            "age": time.time() - o["update"] if o.get("update") else None})
+                trip = each * cap - ticket
+                mins = one_way + back
+                out.append({"country": FLY[code][0], "code": code, "name": it.get("name"), "id": it.get("id"),
+                            "cost": it["cost"], "mv": mv, "qty": qty, "at_arrival": at_arrival, "risk": risk,
+                            "sell_per_hr": rate * 60 if rate is not None else None, "each": each, "trip": trip,
+                            "ticket": ticket, "ticket_est": not p.get("fee"), "mins": mins, "one_way": one_way,
+                            "hr": trip / (mins / 60), "need_cash": it["cost"] * cap + ticket,
+                            "affordable": None if cash is None else cash >= it["cost"] * cap + ticket,
+                            "time_est": not p.get("out_secs"), "age": age})
         out.sort(key=lambda x: -x["hr"])
-        return jsonify(travel=out[:40])
+        return jsonify(travel=out, capacity=cap, capacity_seen=seen_cap, speed_factor=factor)
     except Exception as e:
         return fail(e)
 
@@ -938,6 +997,10 @@ def task_track():
             bq_load("market_prices", rows)
         except Exception as e:
             errors.append(f"market: {e}")
+        try:
+            record_abroad_stock()
+        except Exception as e:
+            errors.append(f"abroad stock: {e}")
         try:
             sent += market_alerts(state, cfg, now)
         except Exception as e:

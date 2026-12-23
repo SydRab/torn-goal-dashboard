@@ -220,3 +220,39 @@ CREATE TABLE IF NOT EXISTS `torn-tracker-518400.torn.oc_status` (
   ts TIMESTAMP, in_oc BOOL, oc_id INT64, name STRING, difficulty INT64, status STRING,
   ready_at TIMESTAMP, position STRING, pass_rate INT64)
 PARTITION BY DATE(ts);
+
+-- TRAVEL: abroad stock history (YATA, every 30 min) and your own flight profile from the log.
+CREATE TABLE IF NOT EXISTS `torn-tracker-518400.torn.abroad_stock` (
+  ts TIMESTAMP, country STRING, item_id INT64, item STRING, qty INT64, cost INT64, yata_update TIMESTAMP)
+PARTITION BY DATE(ts);
+
+-- How fast each abroad item sells out: units bought per minute over the last 6 hours (restocks ignored).
+CREATE OR REPLACE VIEW `torn-tracker-518400.torn.abroad_sell_rate` AS
+WITH s AS (
+  SELECT country, item_id, ts, qty, LAG(qty) OVER (PARTITION BY country, item_id ORDER BY ts) prev_qty,
+    TIMESTAMP_DIFF(ts, LAG(ts) OVER (PARTITION BY country, item_id ORDER BY ts), SECOND) / 60 mins
+  FROM `torn-tracker-518400.torn.abroad_stock` WHERE ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 6 HOUR)
+)
+SELECT country, item_id, SUM(GREATEST(prev_qty - qty, 0)) sold, SUM(mins) mins,
+  SAFE_DIVIDE(SUM(GREATEST(prev_qty - qty, 0)), SUM(mins)) per_min
+FROM s WHERE prev_qty IS NOT NULL GROUP BY 1, 2;
+
+-- Your real one-way flight times (seconds), ticket costs and carrying capacity, from Travel log entries.
+-- Torn country ids: 2 Mexico, 3 Hawaii, 4 South Africa, 5 Japan, 6 China, 7 Argentina, 8 Switzerland, 9 Canada, 10 UK, 11 UAE, 12 Cayman.
+CREATE OR REPLACE VIEW `torn-tracker-518400.torn.travel_profile` AS
+WITH d AS (
+  SELECT ts, CAST(JSON_VALUE(data, '$.origin') AS INT64) origin, CAST(JSON_VALUE(data, '$.destination') AS INT64) dest,
+    CAST(JSON_VALUE(data, '$.duration') AS INT64) secs, JSON_VALUE(data, '$.travel_method') method
+  FROM `torn-tracker-518400.torn.log_clean` WHERE title = 'Travel depart'
+), f AS (
+  SELECT ts, CAST(JSON_VALUE(data, '$.cost') AS INT64) fee FROM `torn-tracker-518400.torn.log_clean` WHERE title = 'Travel fee'
+)
+SELECT IF(d.origin = 1, d.dest, d.origin) country_id,
+  APPROX_QUANTILES(IF(d.origin = 1, d.secs, NULL), 2 IGNORE NULLS)[SAFE_OFFSET(1)] out_secs,
+  APPROX_QUANTILES(IF(d.origin != 1, d.secs, NULL), 2 IGNORE NULLS)[SAFE_OFFSET(1)] back_secs,
+  APPROX_QUANTILES(f.fee, 2 IGNORE NULLS)[SAFE_OFFSET(1)] fee,
+  (SELECT MAX(CAST(JSON_VALUE(data, '$.quantity') AS INT64)) FROM `torn-tracker-518400.torn.log_clean`
+     WHERE title = 'Item abroad buy' AND ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 14 DAY)) capacity_seen
+FROM d LEFT JOIN f ON f.ts = d.ts AND d.origin = 1
+WHERE d.method = 'standard' AND d.ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 30 DAY)
+GROUP BY 1;
