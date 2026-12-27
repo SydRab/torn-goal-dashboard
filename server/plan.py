@@ -23,10 +23,10 @@ def next_quarter(t):
 
 
 def nerve_tip(t):
-    """Trash can hold Binders at weekends, until collection on Monday 06:00 TCT (11:30 IST)."""
+    """Graffiti first for crime experience, then money crimes. Trash can hold Binders at weekends, until collection on Monday 06:00 TCT (11:30 IST)."""
     u = datetime.datetime.fromtimestamp(t, datetime.timezone.utc)
     trash = u.weekday() >= 5 or (u.weekday() == 0 and u.hour < 6)
-    return "Search for Cash in the trash" if trash else "Pharmacy shoplifting"
+    return "East Side graffiti for the first 100 a day, then " + ("Search for Cash in the trash" if trash else "Pharmacy shoplifting")
 
 
 def pick_runs(rows):

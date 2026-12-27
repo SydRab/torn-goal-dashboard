@@ -159,7 +159,7 @@ def test_saved_goals_change_once(game):
     c = game["files"]["config.json"]
     assert c["sell_list"] == ["camel plushie", "Tribulus Omanense", "Shark Fin", "Binder"] and c["cash_max"] == 5
     assert c["targets"]["travel_profit_day"] == 3000000 and c["island_until"] == "2027-01-03 19:30"
-    assert c["dated_goals"] == ["total stats 4500 by 2027-01-03", "level 20 by 2027-02-01"]
+    assert c["dated_goals"] == ["total stats 4500 by 2027-01-03", "level 20 by 2027-02-01", *main.CRIME_GOALS]
     c["targets"]["travel_profit_day"] = 1
     main.update_saved_settings(st)
     assert game["files"]["config.json"]["targets"]["travel_profit_day"] == 1
@@ -169,3 +169,12 @@ def test_failed_settings_read_writes_nothing(game):
     st = {}
     main.update_saved_settings(st)
     assert game["files"] == {} and st == {}
+
+
+def test_crime_goals_keep_edits_made_after_the_first_version(game):
+    game["files"]["config.json"] = {"targets": {"energy": 300}, "dated_goals": ["total stats 4000 by 2027-01-05", "shoplifting skill 25 by 2027-01-06"]}
+    state = {"settings_v": 1}
+    main.update_saved_settings(state)
+    c = game["files"]["config.json"]
+    assert c["targets"] == {"energy": 300} and c["dated_goals"] == ["total stats 4000 by 2027-01-05", *main.CRIME_GOALS]
+    assert state["settings_v"] == main.SETTINGS_V

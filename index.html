@@ -127,7 +127,7 @@ svg{display:block;width:100%}
     <label>Candy jumps per day (0 = no jump reminders)<input id="t_jump_day" type="number"></label>
     <label>Xanax per day (0 = not tracked)<input id="t_xanax_day" type="number"></label>
     <label>Travel profit per day ($)<input id="t_travel_profit_day" type="number"></label>
-    <label>Dated goals, one per line, like "total stats 3700 by 2027-01-06" or "shoplifting skill 25 by 2027-01-06"<textarea id="c_dated_goals"></textarea></label>
+    <label>Dated goals, one per line, like "total stats 3700 by 2027-01-06" or "graffiti skill 35 by 2027-01-03"<textarea id="c_dated_goals"></textarea></label>
     <label>Evening goal check (IST, HH:MM)<input id="c_goal_check_ist"></label>
     <label>Bedtime (IST, HH:MM): the overnight outbound must land before it<input id="c_bedtime_ist"></label>
     <label>Overnight trip destination<input id="c_overnight_trip"></label>
@@ -234,12 +234,11 @@ function nextCourse(){const n=eduStatus().find(x=>x.st==='todo');return n?`${n.c
 const BANKD={'1w':7,'2w':14,'1m':30,'2m':60,'3m':90};
 function bankRates(){if(!T||!T.bank)return [];return Object.entries(T.bank).filter(([k])=>BANKD[k]).map(([k,v])=>{const apr=parseFloat(v)/100,d=BANKD[k];return {k,apr,d,eff:Math.pow(1+apr*d/365,365/d)-1}}).sort((a,b)=>b.eff-a.eff)}
 function crimeAdvice(){
-  const g=n=>CR.find(c=>c[0].startsWith(n));const boot=g('Bootlegging'),gr=g('Graffiti');
-  if(boot&&+boot[1]<+boot[2])return `Bootlegging ${boot[1]} → ${boot[2]} on safe actions first. Skip anything that risks a critical fail or jail.`;
+  const g=n=>CR.find(c=>c[0].startsWith(n));const gr=g('Graffiti');
   if(gr&&+gr[1]<+gr[2])return `Graffiti on East Side (${gr[1]}/${gr[2]} tags for 5★). Put leftovers into safe 90%+ Shoplifting.`;
   return 'Spend it on your safest 90%+ crimes to keep pushing NNB.';
 }
-function checklistItems(){return ['Disposal: Bury General Waste','Disposal: Burn Old Furniture','Disposal: Sink Broken Appliance','Disposal: Sink Building Debris','Nerve: Bootlegging / Graffiti East Side','Card skimmers checked','Faction OC checked (no travel if one is close)','Energy spent in the gym','Logged in for job (ask about trains)']}
+function checklistItems(){return ['Nerve: 100 on Graffiti East Side, rest on Pharmacy','Card skimmers checked','Faction OC checked (no travel if one is close)','Energy spent in the gym','Logged in for job (ask about trains)']}
 function checklistLeft(){const c=LS.get('check',{});const day=c[tct()]||{};return checklistItems().filter(i=>!day[i]).length}
 
 /* ---------- recommendations ---------- */
