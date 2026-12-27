@@ -1056,7 +1056,8 @@ def travel_runs(cfg, cap=None, cash=None, speed=1.0):
         print("travel profile:", e)
         prof, rates = {}, {}
     seen_cap = next((p["capacity_seen"] for p in prof.values() if p.get("capacity_seen")), None)
-    cap = int(cap or (seen_cap or 10) + (AIRSTRIP_SLOTS if island else 0))
+    base = int(cap or seen_cap or 10)  # a typed capacity is the normal one too, so the island slots still go on top
+    cap = base + (AIRSTRIP_SLOTS if island else 0)
     out = []
     for code, o in (foreign.get("stocks") or {}).items():
         if code not in FLY:
@@ -1094,7 +1095,7 @@ def travel_runs(cfg, cap=None, cash=None, speed=1.0):
                         "affordable": None if cash is None else cash >= it["cost"] * cap + ticket,
                         "time_est": not measured, "age": age})
     out.sort(key=lambda x: -x["hr"])
-    return out, {"capacity": cap, "capacity_seen": seen_cap, "island_until": cfg.get("island_until") if island else None}
+    return out, {"capacity": cap, "capacity_base": base, "capacity_seen": seen_cap, "island_until": cfg.get("island_until") if island else None}
 
 
 @app.route("/api/travel", methods=["GET", "OPTIONS"])

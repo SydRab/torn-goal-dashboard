@@ -101,6 +101,7 @@ def test_island_gives_24_slots_and_3_hour_uae_flights_until_it_ends(game):
     rows, meta = main.travel_runs(game["cfg"])
     uae = next(r for r in rows if r["code"] == "uae")
     assert meta["capacity"] == 24 and uae["one_way"] == pytest.approx(180, abs=1)
+    assert main.travel_runs(game["cfg"], 21)[1]["capacity"] == 26  # typed in Settings: island slots still added
     rows, meta = main.travel_runs({**game["cfg"], "island_until": "2026-01-01 10:00"})
     assert meta["capacity"] == 19 and next(r for r in rows if r["code"] == "uae")["one_way"] == 257
 

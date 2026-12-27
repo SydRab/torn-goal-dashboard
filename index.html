@@ -151,7 +151,7 @@ svg{display:block;width:100%}
   <div class="card" style="margin-top:12px"><h2>This device</h2>
   <div class="form">
     <label>Refresh every (seconds, min 30)<input id="s_poll" type="number" min="30"></label>
-    <label>Travel capacity (items, blank = from your log)<input id="s_capacity" type="number"></label>
+    <label>Travel capacity without an island (items, blank = from your log)<input id="s_capacity" type="number"></label>
     <label>Flight time multiplier (1 standard, 0.7 airstrip, 0.3 business)<input id="s_speed" type="number" step="0.05"></label>
     <label>Goal level<input id="s_goalLevel" type="number"></label>
     <label>Balanced-stats goal (total)<input id="s_statGoal" type="number"></label>
@@ -173,7 +173,7 @@ const SS={get(k){try{return sessionStorage.getItem('tgd_'+k)||''}catch(e){return
 const DEFAULT_SERVER='';
 const DEF={poll:60,capacity:'',speed:1,goalLevel:15,statGoal:20000,nnb:'36,41',
  edu:['CMT2570 Fundamentals Of Computer Architecture','CMT2128 Overclocking','CMT2129 Advanced Overclocking'].join('\n')};
-let S={...DEF,...LS.get('settings',{})};if(+S.capacity===14)S.capacity='';  // 14 was the old default; blank now means 'use the capacity from your log'
+let S={...DEF,...LS.get('settings',{})};if([14,19].includes(+S.capacity))S.capacity='';  // blank means 'use the capacity from your log'. 14 was the old default; 19 is what the log says and hid the island slots
 let C={cash_max:200000,fee_pct:5,min_qty:10,market_every_min:30,using_xanax:false,watchlist:[],sell_list:[]};
 let server=LS.get('server','')||DEFAULT_SERVER;
 let pw=LS.get('pw','')||SS.get('pw');
@@ -467,7 +467,7 @@ function renderTravel(){
   const card=(o,label)=>{const r=o.r,l=leaveIn(o);return `<div class="card" style="background:#20272c;margin-bottom:8px">
     <div class="row"><span><b>${label}: fly to ${esc(r.country)}, buy ${cap} × ${esc(r.name)}</b></span><b class="good">+${fmt$(o.value)}</b></div>
     <div class="mut">Carry ${fmt$(r.need_cash)} (items + ticket) · leave ${l<5?'<b>now</b>':'by <b>'+clock(l)+'</b> (short runs fit before then)'} · land ${clock(l+r.one_way)} · ${o.kind==='overnight'?'return flies while you sleep, home about '+clock(l+r.mins):'back '+clock(l+r.mins)}${o.runs>1?` · repeat ${o.runs}× before bed (${fmt$(r.trip)} each)`:''}${r.risk==='tight'?' · <span class="warn">stock is tight, check before leaving</span>':''}</div>${breakdown(r)}</div>`};
-  let h=`<p class="mut">Capacity ${cap}${TRVMETA.island_until?` (${TRVMETA.capacity_seen||10} + 5 from your island, flights 30% shorter until ${esc(TRVMETA.island_until)} IST)`:TRVMETA.capacity_seen?' (from your log)':''} · cash ${fmt$(cash)} · ${hrs}h until bed</p>`;
+  let h=`<p class="mut">Capacity ${cap}${TRVMETA.island_until?` (${TRVMETA.capacity_base||TRVMETA.capacity_seen||10} + 5 from your island, flights 30% shorter until ${esc(TRVMETA.island_until)} IST)`:TRVMETA.capacity_seen?' (from your log)':''} · cash ${fmt$(cash)} · ${hrs}h until bed</p>`;
   if(!opts.length)h+='<p class="bad">No profitable run fits ${fmt$(cash)} and ${hrs}h. If you have money in the vault or faction, type how much you can take in "Cash you can take".</p>';
   else{
     h+=card(opts[0],'Do this');
