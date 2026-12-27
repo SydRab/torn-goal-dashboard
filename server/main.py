@@ -1249,7 +1249,7 @@ def plan_reminders(state, cfg, u, oc, woke):
             r["jump_on"] = None
             if 600 < ready_at - now <= 5400 and not r.get("prep"):
                 telegram(f"Candy jump possible about {plan.clock(ready_at)}. Have {plan.JUMP_CANDIES} candies and 1 Ecstasy ready, "
-                         f"and keep your energy for it, apart from mission attacks. {candy_line()}".strip())
+                         f"and don't spend energy on attacks. {candy_line()}".strip())
                 r["prep"], sent = True, sent + 1
 
     if place in ("out", "abroad") and code:

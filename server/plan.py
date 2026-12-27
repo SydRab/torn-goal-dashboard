@@ -72,7 +72,7 @@ def build_plan(now, live, awake, sleep, cap):
             leave = at + 15 * 60
         elif energy_at(t) >= 30:
             if not jumped and cooldown_at <= t + 6 * 3600:
-                add(t, "gym", "Save your energy for the candy jump. A mission attack (25 energy) is fine, others can wait.")
+                add(t, "gym", "Save your energy for the candy jump. No attacks.")
             else:
                 add(t, "gym", f"Train about {int(energy_at(t) // 5 * 5)} energy.")
                 energy, energy_t = 0, t
