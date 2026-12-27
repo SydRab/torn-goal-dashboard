@@ -20,6 +20,7 @@ from flask import Flask, jsonify, request
 from google.cloud import bigquery, storage
 
 import forum
+import plan
 
 PROJECT = os.environ.get("PROJECT", "")
 BUCKET = os.environ.get("BUCKET", "")
@@ -46,8 +47,10 @@ DEFAULT_CFG = {
     "min_qty": 10,        # buy alert only when at least this many units sit near the lowest price
     "sell_list": [],      # items you hold and want a sell-high alert for
     # goals scorecard: daily targets per IST day, plus dated goals as "<what> <target> by YYYY-MM-DD"
-    "targets": {"nerve_day": 125, "energy_day": 400, "xanax_day": 1, "travel_profit_day": 1300000},
-    "dated_goals": ["total stats 3700 by 2027-01-06", "shoplifting skill 25 by 2027-01-06"],
+    "targets": {"nerve_day": 125, "energy_day": 400, "jump_day": 1, "xanax_day": 0, "travel_profit_day": 2000000},
+    "dated_goals": ["total stats 4500 by 2027-01-03", "shoplifting skill 25 by 2027-01-06"],
+    "island_until": "",          # rented private island with airstrip and pilot: "YYYY-MM-DD HH:MM" IST, blank = none
+    "plan_ist": "12:00",         # the plan is sent when you wake up; this is the fallback if no wake-up is seen by then
     "goal_check_ist": "21:00",   # evening Telegram: what's still behind today
     "bedtime_ist": "23:30",      # overnight run: outbound must LAND before this (you buy awake), return flies while you sleep
     "overnight_trip": "UAE",
@@ -153,23 +156,37 @@ def get_cfg():
     return cfg
 
 
-SELL_SEED_V = 1
+SETTINGS_V = 1  # bump together with new values below to change saved settings once on the next deploy
 SELL_SEED = ["Tribulus Omanense", "Camel Plushie", "Shark Fin", "Binder"]  # what the log shows you selling most, plus Binder
+ISLAND_SEED = "2027-01-03 19:30"
+TARGET_SEED = {"nerve_day": 125, "energy_day": 400, "jump_day": 1, "xanax_day": 0, "travel_profit_day": 3000000}
+STATS_GOAL_SEED = "total stats 4500 by 2027-01-03"
 
 
-def seed_sell_list(state, cfg):
-    """Once: adds SELL_SEED to the saved sell list. Runs one time only, so removing an item in Settings sticks."""
-    if state.get("sell_seed_v") == SELL_SEED_V:
+def update_saved_settings(state):
+    """Island-week goals, written into the saved settings once. Later edits in Settings are never overwritten."""
+    if state.get("settings_v") == SETTINGS_V:
         return
     saved = gcs_get("config.json", {})
     if not saved:  # a failed read looks the same as no settings, and writing now could wipe them: try next run
         return
     old = saved.get("sell_list") or []
-    new = [x for x in SELL_SEED if x.lower() not in {str(o).lower() for o in old}]
-    if new:
-        saved["sell_list"] = cfg["sell_list"] = [*old, *new]
-        gcs_put("config.json", saved)
-    state["sell_seed_v"] = SELL_SEED_V
+    saved["sell_list"] = [*old, *(x for x in SELL_SEED if x.lower() not in {str(o).lower() for o in old})]
+    saved["island_until"] = ISLAND_SEED
+    saved["targets"] = {**(saved.get("targets") or {}), **TARGET_SEED}
+    goals = saved.get("dated_goals") or DEFAULT_CFG["dated_goals"]
+    saved["dated_goals"] = [STATS_GOAL_SEED, *(g for g in goals if not str(g).lower().startswith("total stats"))]
+    gcs_put("config.json", saved)
+    state["settings_v"] = SETTINGS_V
+
+
+def island_end(cfg):
+    """End of the island rental as a timestamp while it's active, else None."""
+    try:
+        end = datetime.datetime.strptime(str(cfg.get("island_until") or "").strip(), "%Y-%m-%d %H:%M").replace(tzinfo=IST).timestamp()
+    except ValueError:
+        return None
+    return end if end > time.time() else None
 
 
 def telegram(text):
@@ -351,6 +368,7 @@ def behind_today(cfg):
     t, today = g["targets"], (g["days"][-1] if g["days"] else {})
     rows = [("Nerve", today.get("nerve", 0), t.get("nerve_day"), "{:,.0f}"),
             ("Energy trained", today.get("energy", 0), t.get("energy_day"), "{:,.0f}"),
+            ("Candy jumps", today.get("jumps", 0), t.get("jump_day"), "{:,.0f}"),
             ("Xanax", today.get("xanax", 0), t.get("xanax_day"), "{:,.0f}"),
             ("Travel profit", today.get("travel_profit", 0), t.get("travel_profit_day"), "${:,.0f}")]
     return [(n, a, tg, fm) for n, a, tg, fm in rows if tg and a < tg], g
@@ -366,18 +384,34 @@ def at_ist(hhmm, window_min):
     return start <= now < start + datetime.timedelta(minutes=window_min)
 
 
-def overnight_one_way_min(dest):
-    """Your logged one-way minutes to the overnight destination, else the standard table x your speed factor."""
-    code = next((c for c, v in FLY.items() if v[0].lower() == dest.lower() or c == dest.lower()[:3]), "uae")
+AIRSTRIP_SPEED, AIRSTRIP_SLOTS = 0.7, 5
+
+
+def flight_mins(code, prof, island):
+    """(out, back, measured) in minutes: your logged times, else the standard table x your speed factor.
+    With the island's airstrip: logged airstrip flights if there are any, else 70% of the standard time."""
+    p = prof.get(FLY_META[code][0]) or {}
+    if island and p.get("air_out_secs"):
+        return p["air_out_secs"] / 60, (p.get("air_back_secs") or p["air_out_secs"]) / 60, True
+    ratios = sorted(q["out_secs"] / 60 / FLY[c][1] for c, (cid, _) in FLY_META.items() for q in [prof.get(cid)] if q and q.get("out_secs"))
+    out = p["out_secs"] / 60 if p.get("out_secs") else FLY[code][1] * (ratios[len(ratios) // 2] if ratios else 1.0)
+    back = p["back_secs"] / 60 if p.get("back_secs") else out
+    k = AIRSTRIP_SPEED if island else 1
+    return out * k, back * k, bool(p.get("out_secs"))
+
+
+def country_code(name):
+    n = str(name or "").strip().lower()
+    n = {"united arab emirates": "uae", "dubai": "uae", "uk": "uni"}.get(n, n)
+    return next((c for c, v in FLY.items() if n in (c, v[0].lower())), None)
+
+
+def overnight_one_way_min(dest, cfg):
     try:
         prof, _ = travel_profile()
     except Exception:
         prof = {}
-    p = prof.get(FLY_META[code][0]) or {}
-    if p.get("out_secs"):
-        return p["out_secs"] / 60
-    ratios = [q["out_secs"] / 60 / FLY[c][1] for c, (cid, _) in FLY_META.items() for q in [prof.get(cid)] if q and q.get("out_secs")]
-    return FLY[code][1] * (sorted(ratios)[len(ratios) // 2] if ratios else 1.0)
+    return flight_mins(country_code(dest) or "uae", prof, island_end(cfg))[0]
 
 
 def leave_by_ist(bedtime, minutes_before):
@@ -403,7 +437,7 @@ def timed_reminders(state, cfg, u, oc):
         r["goal_check"], sent = day, sent + 1
     flying = (u.get("travel", {}).get("time_left") or 0) > 0
     dest = str(cfg.get("overnight_trip", "UAE"))
-    one_way = overnight_one_way_min(dest)
+    one_way = overnight_one_way_min(dest, cfg)
     leave = leave_by_ist(cfg.get("bedtime_ist", "23:30"), one_way + 15)  # 15 min to buy and turn around
     if leave and at_ist(leave, 60) and r.get("overnight") != day:
         if not flying:
@@ -496,7 +530,7 @@ MESSAGES = {
     "booster": "Booster cooldown is clear.",
     "drug": "Drug cooldown is clear.",
     "edu": "No course running. Enroll in the next one.",
-    "landed": "Your flight has landed. Spend nerve, train, restock and fly again.",
+    "landed": "You're home. List what you bought, spend nerve, then gym. Save the energy if a candy jump is close. Fly again within 20 minutes.",
     "energy_soon": "Energy is full in under 30 minutes. Plan your gym session.",
     "no_oc": "You're not in an organized crime. Join one on the faction OC page.",
     "oc_soon": "Your OC is ready within the hour. Stay in Torn, don't fly.",
@@ -611,7 +645,7 @@ def build_report():
             lines += ["", f"YESTERDAY vs TARGETS ({y['day']})",
                       f"{mark(y['nerve'], t['nerve_day'])} nerve {y['nerve']:,.0f}/{t['nerve_day']:,.0f}",
                       f"{mark(y['energy'], t['energy_day'])} energy trained {y['energy']:,.0f}/{t['energy_day']:,.0f}",
-                      f"{mark(y['xanax'], t['xanax_day'])} xanax {y['xanax']}/{t['xanax_day']:g}",
+                      f"{mark(y.get('jumps', 0), t['jump_day'])} candy jump {y.get('jumps', 0)}/{t['jump_day']:g}",
                       f"{mark(y['travel_profit'], t['travel_profit_day'])} travel profit ${y['travel_profit']:,.0f}/${t['travel_profit_day']:,.0f}"]
         dg = [d for d in g["dated"] if not d.get("error")]
         if dg:
@@ -1006,70 +1040,259 @@ def travel_profile():
     return cached("travel_profile", 600, load)
 
 
+def travel_runs(cfg, cap=None, cash=None, speed=1.0):
+    """Every abroad item as a run for YOU: real flight times and ticket costs, and whether stock should last until you land."""
+    fee, island = cfg["fee_pct"] / 100, island_end(cfg)
+    foreign, cat = yata_export(), items()
+    try:
+        prof, rates = travel_profile()
+    except Exception as e:
+        print("travel profile:", e)
+        prof, rates = {}, {}
+    seen_cap = next((p["capacity_seen"] for p in prof.values() if p.get("capacity_seen")), None)
+    cap = int(cap or (seen_cap or 10) + (AIRSTRIP_SLOTS if island else 0))
+    out = []
+    for code, o in (foreign.get("stocks") or {}).items():
+        if code not in FLY:
+            continue
+        cid, table_fee = FLY_META[code]
+        p = prof.get(cid) or {}
+        one_way, back, measured = flight_mins(code, prof, island)
+        if speed != 1:  # manual override in Settings: standard table x multiplier
+            one_way = back = FLY[code][1] * speed
+        ticket = p.get("fee") or table_fee
+        age = time.time() - o["update"] if o.get("update") else 0
+        for it in o.get("stocks") or []:
+            mv = (cat.get(str(it.get("id"))) or [None, 0])[1]
+            if not mv:
+                continue
+            qty = it.get("quantity") or 0
+            rate = rates.get((code, to_int(it.get("id"))))
+            at_arrival = qty - rate * (one_way + age / 60) if rate is not None else None
+            if qty <= 0:
+                risk = "sold out"
+            elif qty < cap:
+                risk = "not enough stock"
+            elif rate is not None:
+                risk = "likely gone" if at_arrival < cap else "tight" if at_arrival < cap * 3 else "ok"
+            else:
+                risk = "tight" if qty < cap * 5 else "ok"
+            each = mv * (1 - fee) - it["cost"]
+            trip = each * cap - ticket
+            mins = one_way + back
+            out.append({"country": FLY[code][0], "code": code, "name": it.get("name"), "id": it.get("id"),
+                        "cost": it["cost"], "mv": mv, "qty": qty, "at_arrival": at_arrival, "risk": risk,
+                        "sell_per_hr": rate * 60 if rate is not None else None, "each": each, "trip": trip,
+                        "ticket": ticket, "ticket_est": not p.get("fee"), "mins": mins, "one_way": one_way,
+                        "hr": trip / (mins / 60), "need_cash": it["cost"] * cap + ticket,
+                        "affordable": None if cash is None else cash >= it["cost"] * cap + ticket,
+                        "time_est": not measured, "age": age})
+    out.sort(key=lambda x: -x["hr"])
+    return out, {"capacity": cap, "capacity_seen": seen_cap, "island_until": cfg.get("island_until") if island else None}
+
+
 @app.route("/api/travel", methods=["GET", "OPTIONS"])
 def api_travel():
-    """Ranks abroad runs for YOU: your real flight times and ticket costs, what you can afford,
-    and whether stock is likely to last until you land."""
     g = guard()
     if g:
         return g
     try:
-        fee = get_cfg()["fee_pct"] / 100
-        foreign, cat = yata_export(), items()
-        try:
-            prof, rates = travel_profile()
-        except Exception as e:
-            print("travel profile:", e)
-            prof, rates = {}, {}
-        seen_cap = next((p["capacity_seen"] for p in prof.values() if p.get("capacity_seen")), None)
-        cap = int(float(request.args.get("capacity") or seen_cap or 10))
-        cash = to_float(request.args.get("cash"))
-        speed = float(request.args.get("speed") or 1)
-        # personal speed factor: your logged flight time vs the standard table, applied where you haven't flown yet
-        ratios = [p["out_secs"] / 60 / FLY[c][1] for c, (cid, _) in FLY_META.items()
-                  for p in [prof.get(cid)] if p and p.get("out_secs")]
-        factor = sorted(ratios)[len(ratios) // 2] if ratios else 1.0
-        out = []
-        for code, o in (foreign.get("stocks") or {}).items():
-            if code not in FLY:
-                continue
-            cid, table_fee = FLY_META[code]
-            p = prof.get(cid) or {}
-            one_way = (p.get("out_secs") / 60) if p.get("out_secs") else FLY[code][1] * factor
-            back = (p.get("back_secs") / 60) if p.get("back_secs") else one_way
-            if speed != 1:  # manual override (airstrip / business class): standard table x multiplier
-                one_way = back = FLY[code][1] * speed
-            ticket = p.get("fee") or table_fee
-            age = time.time() - o["update"] if o.get("update") else 0
-            for it in o.get("stocks") or []:
-                mv = (cat.get(str(it.get("id"))) or [None, 0])[1]
-                if not mv:
-                    continue
-                qty = it.get("quantity") or 0
-                rate = rates.get((code, to_int(it.get("id"))))
-                at_arrival = qty - rate * (one_way + age / 60) if rate is not None else None
-                if qty <= 0:
-                    risk = "sold out"
-                elif qty < cap:
-                    risk = "not enough stock"
-                elif rate is not None:
-                    risk = "likely gone" if at_arrival < cap else "tight" if at_arrival < cap * 3 else "ok"
-                else:
-                    risk = "tight" if qty < cap * 5 else "ok"
-                each = mv * (1 - fee) - it["cost"]
-                trip = each * cap - ticket
-                mins = one_way + back
-                out.append({"country": FLY[code][0], "code": code, "name": it.get("name"), "id": it.get("id"),
-                            "cost": it["cost"], "mv": mv, "qty": qty, "at_arrival": at_arrival, "risk": risk,
-                            "sell_per_hr": rate * 60 if rate is not None else None, "each": each, "trip": trip,
-                            "ticket": ticket, "ticket_est": not p.get("fee"), "mins": mins, "one_way": one_way,
-                            "hr": trip / (mins / 60), "need_cash": it["cost"] * cap + ticket,
-                            "affordable": None if cash is None else cash >= it["cost"] * cap + ticket,
-                            "time_est": not p.get("out_secs"), "age": age})
-        out.sort(key=lambda x: -x["hr"])
-        return jsonify(travel=out, capacity=cap, capacity_seen=seen_cap, speed_factor=factor)
+        rows, meta = travel_runs(get_cfg(), to_int(request.args.get("capacity") or None), to_float(request.args.get("cash")),
+                                 float(request.args.get("speed") or 1))
+        return jsonify(travel=rows, **meta)
     except Exception as e:
         return fail(e)
+
+
+# ---------------------------------------------------------------- day plan and its reminders
+WAKE_GAP_S = 4.5 * 3600   # this long without any action counts as sleep
+AWAKE_S = 14 * 3600
+
+
+def runs_with_stock(cfg):
+    """travel_runs plus how often each item was in stock over the last 3 days and the usual wait for a restock."""
+    rows, meta = travel_runs(cfg)
+    seen = cached("availability", 1800, lambda: {(r["country"], r["item_id"]): r for r in bq_query(
+        f"SELECT * FROM {T}.abroad_availability`")})
+    out = []
+    for r in rows:
+        a = seen.get((r["code"], to_int(r["id"]))) or {}
+        out.append({**r, "in_stock": a.get("in_stock"), "avg_wait": a.get("avg_wait"),
+                    "tradeable": a.get("type") in ("Plushie", "Flower") or r["name"] == "Shark Fin"})
+    return out, meta
+
+
+def where_now(u):
+    """('home' | 'out' | 'back' | 'abroad', country code, seconds left)."""
+    tr = u.get("travel") or {}
+    left, dest = tr.get("time_left") or 0, tr.get("destination") or "Torn"
+    if dest in ("Torn", "Torn City"):
+        return ("back" if left > 0 else "home"), None, left
+    return ("out" if left > 0 else "abroad"), country_code(dest), left
+
+
+def live_state(u, state, cfg, oc):
+    now, (place, code, left) = time.time(), where_now(u)
+    home_at = now + left
+    if place in ("out", "abroad"):
+        try:
+            prof = travel_profile()[0]
+        except Exception:
+            prof = {}
+        home_at += (flight_mins(code, prof, island_end(cfg))[1] if code else 90) * 60 + 300
+    b, cd = (u.get("bars") or {}).get("energy") or {}, u.get("cooldowns") or {}
+    woke = state.get("woke_at")
+    awake_until = woke + AWAKE_S if woke else 0
+    ra = (oc or {}).get("ready_at") if (oc or {}).get("in_oc") else None
+    return {"place": place, "code": code, "home_at": home_at, "energy": b.get("current") or 0, "energy_max": b.get("maximum") or 100,
+            "energy_full_at": now + (b.get("fulltime") or 0), "booster_at": now + (cd.get("booster") or 0),
+            "drug_at": now + (cd.get("drug") or 0), "oc_at": ra if ra and ra > now else None,
+            # past the usual 14 hours, or no wake-up seen yet: plan the next 8 hours
+            "awake_until": awake_until if awake_until > now + 3600 else now + 8 * 3600}
+
+
+def candy_line():
+    """Cheapest 25-happiness candy from the latest scan. Empty if none was scanned."""
+    try:
+        rows = bq_query(f"""SELECT item, lowest FROM {T}.market_prices` WHERE ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 6 HOUR)
+            AND item IN ('Lollipop', 'Box of Chocolate Bars', 'Bag of Bon Bons') AND lowest IS NOT NULL
+            QUALIFY ROW_NUMBER() OVER (PARTITION BY item ORDER BY ts DESC) = 1 ORDER BY lowest LIMIT 1""")
+    except Exception as e:
+        print("candy:", e)
+        rows = []
+    if not rows:
+        return ""
+    r = rows[0]
+    return f"Cheapest candy: {r['item']} at {money(r['lowest'])}, about {money(r['lowest'] * plan.JUMP_CANDIES)} for {plan.JUMP_CANDIES}."
+
+
+def day_plan(u, state, cfg, oc):
+    now = time.time()
+    rows, meta = runs_with_stock(cfg)
+    awake, sleep = plan.pick_runs(rows)
+    live = live_state(u, state, cfg, oc)
+    g = goals_payload(cfg)
+    t, today = g["targets"], (g["days"][-1] if g["days"] else {})
+    progress = []
+    for label, key, tk, fm in (("Candy jump", "jumps", "jump_day", "{:,.0f}"), ("Energy trained", "energy", "energy_day", "{:,.0f}"),
+                               ("Nerve", "nerve", "nerve_day", "{:,.0f}"), ("Travel profit", "travel_profit", "travel_profit_day", "${:,.0f}")):
+        if t.get(tk):
+            a = today.get(key) or 0
+            progress.append({"label": label, "done": a >= t[tk], "text": f"{fm.format(a)} of {fm.format(t[tk])}"})
+    end = island_end(cfg)
+    return {"now": int(now), "steps": plan.build_plan(now, live, awake, sleep, meta["capacity"]), "progress": progress,
+            "jump_at": int(plan.jump_ready_at(now, live)), "candy": candy_line(),
+            "island": f"Island until {plan.day_clock(end, now)}, {datetime.datetime.fromtimestamp(end, IST):%d %b}: "
+                      f"{meta['capacity']} slots, flights 30% shorter." if end else None}
+
+
+@app.route("/api/plan", methods=["GET", "OPTIONS"])
+def api_plan():
+    g = guard()
+    if g:
+        return g
+    try:
+        st = gcs_get("state.json", {})
+        return jsonify(plan=day_plan(user_data(120), st, get_cfg(), st.get("oc_last")))
+    except Exception as e:
+        return fail(e)
+
+
+def track_wake(state, u):
+    """Sleep is irregular, so waking is read from your own activity. True on the first action after a long gap."""
+    la = to_int((u.get("last_action") or {}).get("timestamp"))
+    if not la:
+        return False
+    prev, state["last_action"] = state.get("last_action"), la
+    if prev and la - prev >= WAKE_GAP_S:
+        state["woke_at"] = la
+        return True
+    return False
+
+
+def stock_here(code, cfg):
+    """(best item to buy now, best item usually sold there) in one country."""
+    rows, _ = runs_with_stock(cfg)
+    here = [r for r in rows if r["code"] == code and r["trip"] > 0 and r["tradeable"]]
+    ready = [r for r in here if r["risk"] not in ("sold out", "not enough stock")]
+    return max(ready, key=lambda r: r["trip"], default=None), max(here, key=lambda r: r["trip"], default=None)
+
+
+def plan_reminders(state, cfg, u, oc, woke):
+    """Telegram for the plan: the plan itself, candy jump, landing abroad, restocks abroad, time to fly, island ending."""
+    now, sent = time.time(), 0
+    day = datetime.datetime.now(IST).date().isoformat()
+    r = state.setdefault("plan", {})
+    place, code, left = where_now(u)
+    live = live_state(u, state, cfg, oc)
+    free = (u.get("status") or {}).get("state") not in ("Hospital", "Jail")
+    cap = travel_runs(cfg)[1]["capacity"]
+
+    if woke or not r.get("day") or (r["day"] != day and at_ist(cfg.get("plan_ist", "12:00"), 720)):
+        telegram(plan.plan_text(day_plan(u, state, cfg, oc), now))
+        r["day"], sent = day, sent + 1
+
+    if cfg["targets"].get("jump_day"):
+        ready_at = max(plan.jump_ready_at(now, live), live["home_at"])
+        ready = place == "home" and free and ready_at <= now + 60
+        if ready:
+            if not r.get("jump_on"):
+                r["jump_on"], r["jump_nag"] = now, False
+            again = not r["jump_nag"] and now - r["jump_on"] >= 45 * 60
+            if r["jump_on"] == now or again:
+                start = plan.next_quarter(now)
+                telegram(f"{'Still open: c' if again else 'C'}andy jump window. Start at {plan.clock(start)}: eat {plan.JUMP_CANDIES} candies, take 1 Ecstasy, "
+                         f"then train all energy before {plan.clock(start + 900)}. {candy_line()}".strip())
+                r["jump_nag"], sent = again, sent + 1
+            r["prep"] = False
+        else:
+            r["jump_on"] = None
+            if 600 < ready_at - now <= 5400 and not r.get("prep"):
+                telegram(f"Candy jump possible about {plan.clock(ready_at)}. Have {plan.JUMP_CANDIES} candies and 1 Ecstasy ready, "
+                         f"and don't spend energy on attacks. {candy_line()}".strip())
+                r["prep"], sent = True, sent + 1
+
+    if place in ("out", "abroad") and code:
+        trip = r.setdefault("trip", {})
+        if trip.get("code") != code or (place == "out" and trip.get("landed")):
+            trip = r["trip"] = {"code": code}
+        name = FLY[code][0]
+        if place == "abroad":
+            trip["landed"] = True
+        if (place == "abroad" or left <= 360) and not trip.get("buy"):
+            best, usual = stock_here(code, cfg)
+            when = f"Landing in {name} in {max(1, round(left / 60))} min" if place == "out" else f"In {name}"
+            if best:
+                telegram(f"{when}: buy {cap} x {best['name']} ({money(best['cost'] * cap)}, {best['qty']:,} in stock, "
+                         f"about {money(best['trip'])} profit), then fly back at once.")
+                trip["buy"], sent = True, sent + 1
+            elif usual and not trip.get("wait"):
+                w = f" The usual wait is about {usual['avg_wait']:.0f} min." if usual.get("avg_wait") else ""
+                telegram(f"{when}: {usual['name']} is sold out right now.{w} I'll message you when it's back.")
+                trip["wait"], sent = True, sent + 1
+    elif place in ("back", "home"):
+        r.pop("trip", None)
+
+    if place == "home":
+        r.setdefault("home_since", now)
+        la = to_int((u.get("last_action") or {}).get("timestamp")) or 0
+        if (now - r["home_since"] >= 45 * 60 and not r.get("fly_nag") and now - la < 900 and free
+                and not (live["oc_at"] and live["oc_at"] - now < 4 * 3600)):
+            fly = next((s for s in day_plan(u, state, cfg, oc)["steps"] if s["kind"] in ("fly", "jump")), None)
+            if fly and fly["kind"] == "fly":
+                telegram(f"You've been home 45 minutes. Next run: {fly['text']}")
+                sent += 1
+            r["fly_nag"] = True
+    else:
+        r.pop("home_since", None)
+        r["fly_nag"] = False
+
+    end = island_end(cfg)
+    if end and end - now <= 86400 and r.get("island_end") != cfg["island_until"]:
+        telegram(f"Your island ends {plan.day_clock(end, now)}. Do a last candy jump before then. Renewing is worth up to about "
+                 "$450k a day, all in. If you renew, change the date in Settings. If not, lower the travel target to about $2M.")
+        r["island_end"], sent = cfg["island_until"], sent + 1
+    return sent
 
 
 @app.route("/api/config", methods=["GET", "POST", "OPTIONS"])
@@ -1109,7 +1332,9 @@ def api_config():
         cfg["forum_ids"] = list(dict.fromkeys(ids)) or DEFAULT_CFG["forum_ids"]
     if isinstance(body.get("forum_topics"), list):
         cfg["forum_topics"] = [str(x).strip()[:40] for x in body["forum_topics"] if str(x).strip()][:60]
-    for k in ("goal_check_ist", "bedtime_ist", "forum_digest_ist"):
+    if re.fullmatch(r"(\d{4}-\d{2}-\d{2} \d{1,2}:\d{2})?", str(body.get("island_until", "x")).strip()):
+        cfg["island_until"] = str(body["island_until"]).strip()
+    for k in ("goal_check_ist", "bedtime_ist", "forum_digest_ist", "plan_ist"):
         if re.fullmatch(r"\d{1,2}:\d{2}", str(body.get(k, ""))):
             cfg[k] = body[k]
     if body.get("overnight_trip"):
@@ -1166,9 +1391,10 @@ def task_track():
     state = gcs_get("state.json", {})
     before = json.dumps(state, sort_keys=True)
     try:
-        seed_sell_list(state, cfg)
+        update_saved_settings(state)
+        cfg = get_cfg()
     except Exception as e:
-        print("sell list:", e)
+        print("settings update:", e)
     try:
         u = fetch_user()
     except Exception as e:
@@ -1178,12 +1404,17 @@ def task_track():
     if oc is not None:
         state["oc_last"] = oc
 
+    woke = track_wake(state, u)
     f = flags(u, cfg, oc)
     prev = state.get("flags")
     sent = 0
     if prev is not None:
-        f["landed"] = bool(prev.get("flying")) and not f.get("flying")
+        # landing abroad has its own message with what to buy
+        f["landed"] = bool(prev.get("flying")) and not f.get("flying") and where_now(u)[0] == "home"
+        jump = bool(cfg["targets"].get("jump_day")) and f.get("energy") and f.get("booster") and not (u.get("cooldowns") or {}).get("drug")
         for k, v in f.items():
+            if k in ("energy", "energy_soon", "booster") and jump:
+                continue  # the candy jump message covers these
             if k in MESSAGES and v and not prev.get(k):
                 extra = ""
                 if k == "landed":
@@ -1230,6 +1461,10 @@ def task_track():
         sent += timed_reminders(state, cfg, u, oc)
     except Exception as e:
         errors.append(f"reminders: {e}")
+    try:
+        sent += plan_reminders(state, cfg, u, oc, woke)
+    except Exception as e:
+        errors.append(f"plan: {e}")
     log_rows = sync_log(state, budget_s=40)
     try:
         sync_item_values(state)

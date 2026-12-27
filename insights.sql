@@ -189,7 +189,8 @@ WITH days AS (
   SELECT DATE(ts, 'Asia/Kolkata') day, COUNT(*) xanax FROM `torn-tracker-518400.torn.log_clean` WHERE title = 'Item use xanax' GROUP BY 1
 ), c_buys AS (
   SELECT DATE(b.ts, 'Asia/Kolkata') day,
-    SUM(CAST(JSON_VALUE(b.data, '$.quantity') AS INT64) * (COALESCE(d.market_value, l.market_value) - CAST(JSON_VALUE(b.data, '$.cost_each') AS INT64))) gross,
+    -- 0.95: the item market keeps 5% of every sale
+    SUM(CAST(JSON_VALUE(b.data, '$.quantity') AS INT64) * (0.95 * COALESCE(d.market_value, l.market_value) - CAST(JSON_VALUE(b.data, '$.cost_each') AS INT64))) gross,
     SUM(CAST(JSON_VALUE(b.data, '$.cost_total') AS INT64)) spent
   FROM `torn-tracker-518400.torn.log_clean` b
   LEFT JOIN `torn-tracker-518400.torn.item_values` d ON d.item_id = CAST(JSON_VALUE(b.data, '$.item') AS INT64) AND d.day = DATE(b.ts)
@@ -198,11 +199,17 @@ WITH days AS (
 ), c_fees AS (
   SELECT DATE(ts, 'Asia/Kolkata') day, SUM(CAST(JSON_VALUE(data, '$.cost') AS INT64)) fee, COUNTIF(TRUE) trips
   FROM `torn-tracker-518400.torn.log_clean` WHERE title = 'Travel fee' GROUP BY 1
+), c_jump AS (  -- a jump = Ecstasy followed by at least 50 energy in the gym within 30 minutes
+  SELECT DATE(ts, 'Asia/Kolkata') day, COUNT(*) jumps FROM (
+    SELECT e.ts FROM `torn-tracker-518400.torn.log_clean` e
+    JOIN `torn-tracker-518400.torn.gym_sessions` g ON g.ts BETWEEN e.ts AND TIMESTAMP_ADD(e.ts, INTERVAL 30 MINUTE)
+    WHERE e.title = 'Item use ecstasy' GROUP BY e.ts HAVING SUM(g.energy) >= 50) GROUP BY 1
 )
 SELECT day, IFNULL(nerve, 0) nerve, IFNULL(energy, 0) energy, IFNULL(stats_gained, 0) stats_gained, IFNULL(xanax, 0) xanax,
-  IFNULL(gross, 0) - IFNULL(fee, 0) travel_profit, IFNULL(trips, 0) trips, IFNULL(spent, 0) travel_spent
+  CAST(ROUND(IFNULL(gross, 0) - IFNULL(fee, 0)) AS INT64) travel_profit, IFNULL(trips, 0) trips, IFNULL(spent, 0) travel_spent,
+  IFNULL(jumps, 0) jumps
 FROM days LEFT JOIN c_nerve USING (day) LEFT JOIN c_gym USING (day) LEFT JOIN c_xan USING (day)
-LEFT JOIN c_buys USING (day) LEFT JOIN c_fees USING (day);
+LEFT JOIN c_buys USING (day) LEFT JOIN c_fees USING (day) LEFT JOIN c_jump USING (day);
 
 -- Current crime skill per crime (last level change in the log) and its level 7 days ago, for pace.
 CREATE OR REPLACE VIEW `torn-tracker-518400.torn.crime_skills` AS
@@ -239,23 +246,41 @@ FROM s WHERE prev_qty IS NOT NULL GROUP BY 1, 2;
 
 -- Your real one-way flight times (seconds), ticket costs and carrying capacity, from Travel log entries.
 -- Torn country ids: 2 Mexico, 3 Hawaii, 4 South Africa, 5 Japan, 6 China, 7 Argentina, 8 Switzerland, 9 Canada, 10 UK, 11 UAE, 12 Cayman.
+-- Island flights (any method but 'standard') are kept apart, so times and capacity return to normal when a rental ends.
 CREATE OR REPLACE VIEW `torn-tracker-518400.torn.travel_profile` AS
 WITH d AS (
   SELECT ts, CAST(JSON_VALUE(data, '$.origin') AS INT64) origin, CAST(JSON_VALUE(data, '$.destination') AS INT64) dest,
     CAST(JSON_VALUE(data, '$.duration') AS INT64) secs, JSON_VALUE(data, '$.travel_method') method
-  FROM `torn-tracker-518400.torn.log_clean` WHERE title = 'Travel depart'
+  FROM `torn-tracker-518400.torn.log_clean` WHERE title = 'Travel depart' AND ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 30 DAY)
 ), f AS (
   SELECT ts, CAST(JSON_VALUE(data, '$.cost') AS INT64) fee FROM `torn-tracker-518400.torn.log_clean` WHERE title = 'Travel fee'
+), buys AS (  -- each purchase with the method of the flight that took you there
+  SELECT CAST(JSON_VALUE(l.data, '$.quantity') AS INT64) qty, ARRAY_AGG(d.method ORDER BY d.ts DESC LIMIT 1)[OFFSET(0)] method
+  FROM `torn-tracker-518400.torn.log_clean` l JOIN d ON d.ts <= l.ts
+  WHERE l.title = 'Item abroad buy' AND l.ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 14 DAY) GROUP BY l.ts, qty
 )
 SELECT IF(d.origin = 1, d.dest, d.origin) country_id,
-  APPROX_QUANTILES(IF(d.origin = 1, d.secs, NULL), 2 IGNORE NULLS)[SAFE_OFFSET(1)] out_secs,
-  APPROX_QUANTILES(IF(d.origin != 1, d.secs, NULL), 2 IGNORE NULLS)[SAFE_OFFSET(1)] back_secs,
+  APPROX_QUANTILES(IF(d.origin = 1 AND d.method = 'standard', d.secs, NULL), 2 IGNORE NULLS)[SAFE_OFFSET(1)] out_secs,
+  APPROX_QUANTILES(IF(d.origin != 1 AND d.method = 'standard', d.secs, NULL), 2 IGNORE NULLS)[SAFE_OFFSET(1)] back_secs,
   APPROX_QUANTILES(f.fee, 2 IGNORE NULLS)[SAFE_OFFSET(1)] fee,
-  (SELECT MAX(CAST(JSON_VALUE(data, '$.quantity') AS INT64)) FROM `torn-tracker-518400.torn.log_clean`
-     WHERE title = 'Item abroad buy' AND ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 14 DAY)) capacity_seen
+  (SELECT MAX(qty) FROM buys WHERE method = 'standard') capacity_seen,
+  APPROX_QUANTILES(IF(d.origin = 1 AND d.method != 'standard', d.secs, NULL), 2 IGNORE NULLS)[SAFE_OFFSET(1)] air_out_secs,
+  APPROX_QUANTILES(IF(d.origin != 1 AND d.method != 'standard', d.secs, NULL), 2 IGNORE NULLS)[SAFE_OFFSET(1)] air_back_secs
 FROM d LEFT JOIN f ON f.ts = d.ts AND d.origin = 1
-WHERE d.method = 'standard' AND d.ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 30 DAY)
 GROUP BY 1;
+
+-- How often each abroad item had 20+ units over the last 3 days, and the average wait for that if you landed at a random time.
+CREATE OR REPLACE VIEW `torn-tracker-518400.torn.abroad_availability` AS
+WITH s AS (
+  SELECT country, item_id, TIMESTAMP_SECONDS(DIV(UNIX_SECONDS(ts), 300) * 300) t, MAX(qty) qty
+  FROM `torn-tracker-518400.torn.abroad_stock` WHERE ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR) GROUP BY 1, 2, 3
+), w AS (
+  SELECT *, TIMESTAMP_DIFF(MIN(IF(qty >= 20, t, NULL)) OVER (PARTITION BY country, item_id ORDER BY t
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), t, MINUTE) wait FROM s
+)
+SELECT country, item_id, COUNTIF(qty >= 20) / COUNT(*) in_stock, AVG(wait) avg_wait, ANY_VALUE(v.type) type
+FROM w LEFT JOIN (SELECT item_id, ANY_VALUE(type) type FROM `torn-tracker-518400.torn.item_values` GROUP BY 1) v USING (item_id)
+GROUP BY 1, 2;
 
 -- FORUM: hourly thread lists and the text of posts the tracker has read.
 CREATE TABLE IF NOT EXISTS `torn-tracker-518400.torn.forum_threads` (

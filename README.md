@@ -42,4 +42,13 @@ Targets live in `config.json` (Settings → Goals and reminders): daily nerve, e
 
 Change the time, forums and topics in Settings → Forum summary. If Torn's reply can't be read, Telegram gets one message a day with the reason.
 
-On the first run after the 27 Dec 2026 deploy, `seed_sell_list` adds Tribulus Omanense, Camel Plushie, Shark Fin and Binder to the sell list once. Change the list in Settings as usual.
+## Day plan and island week
+
+`server/plan.py` builds a timed list from live bars, cooldowns, flights, OC time and the two best runs. It shows on the Now tab and goes to Telegram when you wake up (first action after 4.5 quiet hours), or by 12:00 IST if no wake-up was seen.
+
+- **Runs:** while awake, the best profit per hour counting the usual wait for stock (`abroad_availability` view, last 3 days). Before sleep, the best profit per trip among items that rarely sell out. Only flowers, plushies and Shark Fins are considered.
+- **Island:** while `island_until` is in the future, capacity is your usual one plus 5 and flights take 70% of your logged times, replaced by logged airstrip flights once there are some. It all returns to normal when the date passes.
+- **Reminders:** candy jump possible within 90 minutes, jump window open (repeated once after 45 minutes), what to buy just before landing abroad, a sold-out item back in stock while you wait there, home for 45 minutes without flying, and the island ending in a day.
+- **Scorecard:** adds candy jumps. Travel profit now takes off the 5% selling fee.
+
+`update_saved_settings` changes the saved goals once (see `SETTINGS_V`): $3M travel a day, 1 jump a day, 4,500 total stats by 3 January, island until 3 January 19:30, and Tribulus, Camel, Shark Fin and Binder on the sell list. Change any of it in Settings.

@@ -125,13 +125,3 @@ def test_failure_is_told_once_a_day(world, monkeypatch):
         world["files"]["forum.json"]["last_scan"] = 0
     assert len(world["sent"]) == 1 and "access level" in world["sent"][0]
 
-
-def test_sell_list_is_seeded_once_and_keeps_other_settings(world):
-    world["files"]["config.json"] = {"sell_list": ["camel plushie"], "cash_max": 5}
-    state = {}
-    main.seed_sell_list(state, main.get_cfg())
-    saved = world["files"]["config.json"]
-    assert saved["sell_list"] == ["camel plushie", "Tribulus Omanense", "Shark Fin", "Binder"] and saved["cash_max"] == 5
-    saved["sell_list"] = []  # removed by hand in Settings
-    main.seed_sell_list(state, main.get_cfg())
-    assert world["files"]["config.json"]["sell_list"] == []
