@@ -52,12 +52,13 @@ svg{display:block;width:100%}
 
 <div class="wrap">
 <section id="now">
+  <div class="card" style="margin-bottom:12px"><h2>Your plan</h2><div id="dayPlan" class="mut">Loading…</div></div>
   <div class="card"><h2>What to do now</h2><div id="recs"></div></div>
   <div class="grid" id="bars" style="margin-top:12px"></div>
 </section>
 
 <section id="goals">
-  <div class="card"><h2>Scorecard</h2><p class="mut">Daily targets per IST day and dated goals, from your event log and snapshots. Change the targets in Settings → Goals. Travel profit counts abroad purchases at market value minus cost and fees, so it's profit on paper until you sell.</p><div id="scorecard" class="mut">Loading…</div></div>
+  <div class="card"><h2>Scorecard</h2><p class="mut">Daily targets per IST day and dated goals, from your event log and snapshots. Change the targets in Settings → Goals. Travel profit counts abroad purchases at market value minus cost, ticket and the 5% selling fee, so it's profit on paper until you sell. A candy jump counts when you train 50+ energy within 30 minutes of Ecstasy.</p><div id="scorecard" class="mut">Loading…</div></div>
   <div class="grid" id="goalCards" style="margin-top:12px"></div>
   <div class="card" style="margin-top:12px"><h2>Battle stats history</h2><p class="mut">Daily, from BigQuery. The tracker saves a snapshot every 5 minutes, and the chart uses the last one of each day (TCT).</p><svg id="chart" height="180"></svg></div>
   <div class="card" style="margin-top:12px"><h2>Crime skills (typed in by you)</h2><p class="mut">The API doesn't give clean Crimes 2.0 skill levels, so update these yourself. The recommendations use them.</p><div class="scroll"><table id="crimeTbl"></table></div></div>
@@ -123,12 +124,21 @@ svg{display:block;width:100%}
   <div class="form">
     <label>Nerve to spend per day<input id="t_nerve_day" type="number"></label>
     <label>Energy to train per day<input id="t_energy_day" type="number"></label>
-    <label>Xanax per day<input id="t_xanax_day" type="number"></label>
+    <label>Candy jumps per day (0 = no jump reminders)<input id="t_jump_day" type="number"></label>
+    <label>Xanax per day (0 = not tracked)<input id="t_xanax_day" type="number"></label>
     <label>Travel profit per day ($)<input id="t_travel_profit_day" type="number"></label>
     <label>Dated goals, one per line, like "total stats 3700 by 2027-01-06" or "shoplifting skill 25 by 2027-01-06"<textarea id="c_dated_goals"></textarea></label>
     <label>Evening goal check (IST, HH:MM)<input id="c_goal_check_ist"></label>
     <label>Bedtime (IST, HH:MM): the overnight outbound must land before it<input id="c_bedtime_ist"></label>
     <label>Overnight trip destination<input id="c_overnight_trip"></label>
+    <label>Private island with airstrip rented until (IST, YYYY-MM-DD HH:MM, blank = none)<input id="c_island_until" placeholder="2027-01-03 19:30"></label>
+    <label>Send the day plan by (IST, HH:MM) if I haven't seen you wake up<input id="c_plan_ist"></label>
+  </div>
+  <h3 style="margin-top:14px">Forum summary</h3>
+  <div class="form">
+    <label>Send the daily forum summary at (IST, HH:MM)<input id="c_forum_digest_ist"></label>
+    <label>Forum numbers to follow, comma separated (the f= number in the forum's address)<input id="c_forum_ids"></label>
+    <label>Topics to always include (one per line)<textarea id="c_forum_topics"></textarea></label>
   </div>
   <p><button class="pri" id="saveCfgBtn">Save tracker settings</button> <span class="mut" id="cfgMsg"></span></p>
   </div>
@@ -190,13 +200,15 @@ async function refreshMarket(){try{MKT=(await api('/api/market')).market||[];$('
 async function loadChecks(){try{const srv=(await api('/api/checklist')).checklist||{};const c={};for(const k of Object.keys(srv))if(k>=tct())c[k]=srv[k];LS.set('check',c)}catch(e){console.log(e)}}
 let GOALS=null,OC=null;
 async function refreshGoals(){try{const d=await api('/api/goals');GOALS=d.goals;OC=d.oc}catch(e){console.log(e)}}
+let PLAN=null,planErr='';
+async function refreshPlan(){try{PLAN=(await api('/api/plan')).plan;planErr=''}catch(e){planErr=e.message}}
 async function loadConfig(){try{C={...C,...(await api('/api/config')).config};fillCfg()}catch(e){console.log(e)}}
 let lastSlow=0;
 async function refreshAll(force){
   if(!server||!pw){setStatus('Connect in Settings','warn');render();return}
   try{
     setStatus('Refreshing…');await Promise.all([refreshLive(),loadChecks()]);
-    if(force||Date.now()-lastSlow>5*60000){lastSlow=Date.now();await Promise.all([refreshHistory(),refreshMarket(),loadConfig(),refreshGoals()])}
+    if(force||Date.now()-lastSlow>5*60000){lastSlow=Date.now();await Promise.all([refreshHistory(),refreshMarket(),loadConfig(),refreshGoals(),refreshPlan()])}
     setStatus('Live · '+new Date().toLocaleTimeString(),'good');
   }catch(e){setStatus(e.message,'bad')}
   render();checkAlerts();
@@ -294,7 +306,7 @@ function bar(cur,max,col){const p=max?Math.min(100,cur/max*100):0;return `<div c
 const recHTML=()=>recs().map(r=>`<div class="rec p${r.p}"><div><b>${esc(r.t)}</b><span class="mut">${esc(r.d)}</span></div></div>`).join('')||'<p class="mut">Nothing urgent.</p>';
 
 function render(){
-  $('recs').innerHTML=recHTML();
+  $('recs').innerHTML=recHTML();renderPlan();
   renderChecklist();renderCrimes();renderMkt();renderTravel();
   if(!U)return;
   const b=U.bars||{},cd=U.cooldowns||{};
@@ -305,10 +317,18 @@ function render(){
   renderGoals();renderMoney();renderStocks();
 }
 
+function renderPlan(){
+  if(!PLAN){$('dayPlan').textContent=planErr?'No plan: '+planErr:'The plan loads with the next refresh after the server update.';return}
+  const at=t=>new Date(t*1000).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',weekday:'short',hour:'numeric',minute:'2-digit'});
+  $('dayPlan').className='';
+  $('dayPlan').innerHTML=(PLAN.progress||[]).map(x=>`<div class="row"><span>${esc(x.label)} today</span><b class="${x.done?'good':''}">${esc(x.text)}</b></div>`).join('')+
+    `<div class="scroll" style="margin-top:8px"><table><tr><th>Time (IST)</th><th>Do</th></tr>${(PLAN.steps||[]).map(s=>`<tr><td style="white-space:nowrap;vertical-align:top">${at(s.at)}</td><td style="white-space:normal">${s.kind==='jump'||s.kind==='oc'?`<b>${esc(s.text)}</b>`:esc(s.text)}</td></tr>`).join('')||'<tr><td colspan="2">Nothing fits before you sleep.</td></tr>'}</table></div>`+
+    [PLAN.candy,PLAN.island].filter(Boolean).map(x=>`<p class="mut">${esc(x)}</p>`).join('');
+}
 function renderScorecard(){
   if(!GOALS){$('scorecard').textContent='No goal data yet. It loads with the next refresh after the server update.';return}
   const t=GOALS.targets,days=GOALS.days||[],today=days[days.length-1]||{};
-  const M=[['Nerve spent','nerve','nerve_day',fmtN],['Energy trained','energy','energy_day',fmtN],['Xanax','xanax','xanax_day',fmtN],['Travel profit','travel_profit','travel_profit_day',fmt$]];
+  const M=[['Nerve spent','nerve','nerve_day',fmtN],['Energy trained','energy','energy_day',fmtN],['Candy jumps','jumps','jump_day',fmtN],['Xanax','xanax','xanax_day',fmtN],['Travel profit','travel_profit','travel_profit_day',fmt$]].filter(m=>t[m[2]]);
   const cell=(a,tg)=>tg?`<td class="n ${a>=tg?'good':'bad'}">${a>=tg?'✓':'✗'}</td>`:'<td class="n mut">–</td>';
   const last7=days.slice(-8,-1);
   let h=`<div class="grid">`+M.map(([n,k,tk,f])=>`<div><div class="row"><span>${n} today</span><b>${f(today[k]||0)} / ${f(t[tk])}</b></div>${bar(Math.max(today[k]||0,0),t[tk]||1,(today[k]||0)>=t[tk]?'var(--acc)':'')}</div>`).join('')+`</div>`;
@@ -430,7 +450,7 @@ function renderTravel(){
   const card=(o,label)=>{const r=o.r,l=leaveIn(o);return `<div class="card" style="background:#20272c;margin-bottom:8px">
     <div class="row"><span><b>${label}: fly to ${esc(r.country)}, buy ${cap} × ${esc(r.name)}</b></span><b class="good">+${fmt$(o.value)}</b></div>
     <div class="mut">Carry ${fmt$(r.need_cash)} (items + ticket) · leave ${l<5?'<b>now</b>':'by <b>'+clock(l)+'</b> (short runs fit before then)'} · land ${clock(l+r.one_way)} · ${o.kind==='overnight'?'return flies while you sleep, home about '+clock(l+r.mins):'back '+clock(l+r.mins)}${o.runs>1?` · repeat ${o.runs}× before bed (${fmt$(r.trip)} each)`:''}${r.risk==='tight'?' · <span class="warn">stock is tight, check before leaving</span>':''}</div>${breakdown(r)}</div>`};
-  let h=`<p class="mut">Capacity ${cap}${TRVMETA.capacity_seen?' (from your log)':''} · cash ${fmt$(cash)} · ${hrs}h until bed</p>`;
+  let h=`<p class="mut">Capacity ${cap}${TRVMETA.island_until?` (${TRVMETA.capacity_seen||10} + 5 from your island, flights 30% shorter until ${esc(TRVMETA.island_until)} IST)`:TRVMETA.capacity_seen?' (from your log)':''} · cash ${fmt$(cash)} · ${hrs}h until bed</p>`;
   if(!opts.length)h+='<p class="bad">No profitable run fits ${fmt$(cash)} and ${hrs}h. If you have money in the vault or faction, type how much you can take in "Cash you can take".</p>';
   else{
     h+=card(opts[0],'Do this');
@@ -458,10 +478,11 @@ $('trvByHr').addEventListener('click',()=>{TRVSORT={k:'hr',d:-1};renderTravel()}
 for(const id of ['trvHours','trvAll','trvCash','trvFits'])$(id).addEventListener('input',renderTravel);
 
 /* ---------- settings ---------- */
-const TKEYS=['nerve_day','energy_day','xanax_day','travel_profit_day'];
+const TKEYS=['nerve_day','energy_day','jump_day','xanax_day','travel_profit_day'];
 function fillCfg(){
   const t=C.targets||{};for(const k of TKEYS)$('t_'+k).value=t[k]??'';
-  $('c_dated_goals').value=(C.dated_goals||[]).join('\n');for(const k of ['goal_check_ist','bedtime_ist','overnight_trip'])$('c_'+k).value=C[k]||'';
+  $('c_dated_goals').value=(C.dated_goals||[]).join('\n');for(const k of ['goal_check_ist','bedtime_ist','overnight_trip','forum_digest_ist','island_until','plan_ist'])$('c_'+k).value=C[k]||'';
+  $('c_forum_ids').value=(C.forum_ids||[]).join(', ');$('c_forum_topics').value=(C.forum_topics||[]).join('\n');
   for(const k of ['cash_max','fee_pct','min_qty','market_every_min'])$('c_'+k).value=C[k];$('c_sell_list').value=(C.sell_list||[]).join('\n');
   $('c_using_xanax').checked=!!C.using_xanax;$('c_watchlist').value=(C.watchlist||[]).join('\n');
 }
@@ -482,7 +503,9 @@ $('saveCfgBtn').addEventListener('click',async()=>{
   for(const k of ['cash_max','fee_pct','min_qty','market_every_min'])body[k]=+$('c_'+k).value;
   body.targets={};for(const k of TKEYS)body.targets[k]=+$('t_'+k).value;
   body.dated_goals=$('c_dated_goals').value.split('\n').map(s=>s.trim()).filter(Boolean);
-  for(const k of ['goal_check_ist','bedtime_ist','overnight_trip'])body[k]=$('c_'+k).value.trim();
+  body.forum_ids=$('c_forum_ids').value.split(',').map(s=>s.trim()).filter(Boolean);
+  body.forum_topics=$('c_forum_topics').value.split('\n').map(s=>s.trim()).filter(Boolean);
+  for(const k of ['goal_check_ist','bedtime_ist','overnight_trip','forum_digest_ist','island_until','plan_ist'])body[k]=$('c_'+k).value.trim();
   $('cfgMsg').textContent='Saving…';
   try{C={...C,...(await api('/api/config',{method:'POST',body})).config};fillCfg();$('cfgMsg').textContent='Saved on the server.';await refreshGoals();render()}
   catch(e){$('cfgMsg').textContent=e.message}

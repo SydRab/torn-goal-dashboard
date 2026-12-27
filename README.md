@@ -31,3 +31,24 @@ The tracker also loads `item_values` (every item's market value, daily) and send
 ## Goals scorecard and reminders
 
 Targets live in `config.json` (Settings → Goals and reminders): daily nerve, energy, Xanax and travel profit, plus dated goals written as `<what> <number> by YYYY-MM-DD` (`total stats`, a battle stat, `level`, `nerve`, or `<crime> skill`). `goals_daily` and `crime_skills` views supply actuals; `/api/goals` adds pace and projection. Reminders: energy full in 30 min, nerve full while in Torn, landed, not in an OC (every 6 h), OC ready within the hour, evening goal check, and an overnight-run "leave by" reminder timed so the outbound lands before bedtime (return flies while you sleep). OC status changes are logged to `oc_status`.
+
+## Forum summary and guide reader
+
+`server/forum.py` parses and formats; `sync_forum` in `main.py` runs it at the end of the 5-minute job, hourly, with its own state file (`forum.json`), so a forum problem can't affect the rest of the tracker. It uses Torn's API v2 forum endpoints with the same key.
+
+- **Hourly:** thread lists of the followed forums go to `forum_threads`. A new thread in Announcements is sent to Telegram.
+- **Daily (default 09:00 IST, first one right after a deploy):** the 6 threads with the most new replies, each with the start of the opening post and the most-liked reply it read (first and last page), then other active threads that match your topics, then new guides. It quotes posts; it doesn't reword them.
+- **Guide reader:** lists all of Tutorials & Guides one page an hour, then saves the text of up to 5 guides an hour to `forum_posts`, your topics first and then by rating. `forum_guides` shows what has been read.
+
+Change the time, forums and topics in Settings → Forum summary. If Torn's reply can't be read, Telegram gets one message a day with the reason.
+
+## Day plan and island week
+
+`server/plan.py` builds a timed list from live bars, cooldowns, flights, OC time and the two best runs. It shows on the Now tab and goes to Telegram when you wake up (first action after 4.5 quiet hours), or by 12:00 IST if no wake-up was seen.
+
+- **Runs:** while awake, the best profit per hour counting the usual wait for stock (`abroad_availability` view, last 3 days). Before sleep, the best profit per trip among items that rarely sell out. Only flowers, plushies and Shark Fins are considered.
+- **Island:** while `island_until` is in the future, capacity is your usual one plus 5 and flights take 70% of your logged times, replaced by logged airstrip flights once there are some. It all returns to normal when the date passes.
+- **Reminders:** candy jump possible within 90 minutes, jump window open (repeated once after 45 minutes), what to buy just before landing abroad, a sold-out item back in stock while you wait there, home for 45 minutes without flying, and the island ending in a day.
+- **Scorecard:** adds candy jumps. Travel profit now takes off the 5% selling fee.
+
+`update_saved_settings` changes the saved goals once (see `SETTINGS_V`): $3M travel a day, 1 jump a day, 4,500 total stats by 3 January, island until 3 January 19:30, and Tribulus, Camel, Shark Fin and Binder on the sell list. Change any of it in Settings.
