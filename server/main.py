@@ -20,6 +20,7 @@ from flask import Flask, jsonify, request
 from google.cloud import bigquery, storage
 
 import forum
+import merits
 import plan
 
 PROJECT = os.environ.get("PROJECT", "")
@@ -1450,6 +1451,37 @@ def api_forum():
         return g
     try:
         return jsonify(forum=cached("forum_page", 900, lambda: forum_page(get_cfg())))
+    except Exception as e:
+        return fail(e)
+
+
+def merit_facts():
+    """Numbers personalstats doesn't have: church, best skimmer and highest energy seen, from the log and snapshots."""
+    r = bq_query(f"""SELECT
+          SUM(IF(title = 'Church donate', CAST(JSON_VALUE(data, '$.donated') AS INT64), 0)) donated,
+          MAX(IF(title = 'Crime success skimming collect card details', CAST(JSON_VALUE(data, '$.card_details') AS INT64), 0)) skimmer,
+          ARRAY_AGG(IF(title = 'Church pray', UNIX_SECONDS(ts), NULL) IGNORE NULLS) prayers,
+          (SELECT MAX(energy) FROM {T}.snapshots`) energy
+        FROM {T}.log_clean`
+        WHERE title IN ('Church donate', 'Church pray', 'Crime success skimming collect card details')""")[0]
+    return {"church_donated": r["donated"] or 0, "skimmer_best": r["skimmer"] or 0, "energy_best": r["energy"] or 0,
+            "pray_days": merits.pray_days(r["prayers"] or [], time.time())}
+
+
+def merits_page():
+    honor_list = cached("honors", 86400, lambda: torn("https://api.torn.com/torn/?selections=honors")["honors"])
+    u = torn("https://api.torn.com/user/?selections=honors,medals,merits,personalstats")
+    prices = {str(v[0]).lower(): v[1] for v in items().values() if v[0]}
+    return merits.build(u, honor_list, merit_facts(), prices, cached("static", 600, torn_static).get("ptLow"))
+
+
+@app.route("/api/merits", methods=["GET", "OPTIONS"])
+def api_merits():
+    g = guard()
+    if g:
+        return g
+    try:
+        return jsonify(merits=cached("merits_page", 600, merits_page))
     except Exception as e:
         return fail(e)
 

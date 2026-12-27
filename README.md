@@ -43,6 +43,16 @@ Targets live in `config.json` (Settings → Goals and reminders): daily nerve, e
 
 Change the time, forums and topics in Settings → Forum summary. If Torn's reply can't be read, Telegram gets one message a day with the reason.
 
+## Merit tracker
+
+The Merits tab (`/api/merits`, cached 10 minutes) lists the honors from the forum guide [Easy Merits](https://www.torn.com/forums.php#/p=threads&f=61&t=16394278). `server/merits.py` holds the list as data: how to get each one, what it costs and which number shows progress.
+
+- **Done or not:** Torn's own honor list, matched by name. An honor that can't be matched says so on the page.
+- **Progress:** `personalstats`, plus church donations, prayer run and best skimmer from the log and highest energy from the snapshots.
+- **Cost:** today's market value for what is still left, because the guide's prices are from 2024.
+- **Groups:** ours, not the guide's colors, which don't come through the API.
+- **Unspent merits:** honors + medals + bought merits, minus the cost of your current upgrades. An estimate.
+
 ## Day plan and island week
 
 `server/plan.py` builds a timed list from live bars, cooldowns, flights, OC time and the two best runs. It shows on the Now tab and goes to Telegram when you wake up (first action after 4.5 quiet hours), or by 12:00 IST if no wake-up was seen.
