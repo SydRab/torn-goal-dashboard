@@ -130,6 +130,12 @@ svg{display:block;width:100%}
     <label>Bedtime (IST, HH:MM): the overnight outbound must land before it<input id="c_bedtime_ist"></label>
     <label>Overnight trip destination<input id="c_overnight_trip"></label>
   </div>
+  <h3 style="margin-top:14px">Forum summary</h3>
+  <div class="form">
+    <label>Send the daily forum summary at (IST, HH:MM)<input id="c_forum_digest_ist"></label>
+    <label>Forum numbers to follow, comma separated (the f= number in the forum's address)<input id="c_forum_ids"></label>
+    <label>Topics to always include (one per line)<textarea id="c_forum_topics"></textarea></label>
+  </div>
   <p><button class="pri" id="saveCfgBtn">Save tracker settings</button> <span class="mut" id="cfgMsg"></span></p>
   </div>
 
@@ -461,7 +467,8 @@ for(const id of ['trvHours','trvAll','trvCash','trvFits'])$(id).addEventListener
 const TKEYS=['nerve_day','energy_day','xanax_day','travel_profit_day'];
 function fillCfg(){
   const t=C.targets||{};for(const k of TKEYS)$('t_'+k).value=t[k]??'';
-  $('c_dated_goals').value=(C.dated_goals||[]).join('\n');for(const k of ['goal_check_ist','bedtime_ist','overnight_trip'])$('c_'+k).value=C[k]||'';
+  $('c_dated_goals').value=(C.dated_goals||[]).join('\n');for(const k of ['goal_check_ist','bedtime_ist','overnight_trip','forum_digest_ist'])$('c_'+k).value=C[k]||'';
+  $('c_forum_ids').value=(C.forum_ids||[]).join(', ');$('c_forum_topics').value=(C.forum_topics||[]).join('\n');
   for(const k of ['cash_max','fee_pct','min_qty','market_every_min'])$('c_'+k).value=C[k];$('c_sell_list').value=(C.sell_list||[]).join('\n');
   $('c_using_xanax').checked=!!C.using_xanax;$('c_watchlist').value=(C.watchlist||[]).join('\n');
 }
@@ -482,7 +489,9 @@ $('saveCfgBtn').addEventListener('click',async()=>{
   for(const k of ['cash_max','fee_pct','min_qty','market_every_min'])body[k]=+$('c_'+k).value;
   body.targets={};for(const k of TKEYS)body.targets[k]=+$('t_'+k).value;
   body.dated_goals=$('c_dated_goals').value.split('\n').map(s=>s.trim()).filter(Boolean);
-  for(const k of ['goal_check_ist','bedtime_ist','overnight_trip'])body[k]=$('c_'+k).value.trim();
+  body.forum_ids=$('c_forum_ids').value.split(',').map(s=>s.trim()).filter(Boolean);
+  body.forum_topics=$('c_forum_topics').value.split('\n').map(s=>s.trim()).filter(Boolean);
+  for(const k of ['goal_check_ist','bedtime_ist','overnight_trip','forum_digest_ist'])body[k]=$('c_'+k).value.trim();
   $('cfgMsg').textContent='Saving…';
   try{C={...C,...(await api('/api/config',{method:'POST',body})).config};fillCfg();$('cfgMsg').textContent='Saved on the server.';await refreshGoals();render()}
   catch(e){$('cfgMsg').textContent=e.message}

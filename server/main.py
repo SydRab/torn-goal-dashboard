@@ -19,6 +19,8 @@ import urllib.request
 from flask import Flask, jsonify, request
 from google.cloud import bigquery, storage
 
+import forum
+
 PROJECT = os.environ.get("PROJECT", "")
 BUCKET = os.environ.get("BUCKET", "")
 DATASET = os.environ.get("DATASET", "torn")
@@ -49,6 +51,11 @@ DEFAULT_CFG = {
     "goal_check_ist": "21:00",   # evening Telegram: what's still behind today
     "bedtime_ist": "23:30",      # overnight run: outbound must LAND before this (you buy awake), return flies while you sleep
     "overnight_trip": "UAE",
+    # forum tracker: 1 Announcements, 2 General Discussion, 3 the questions forum, 61 Tutorials & Guides
+    "forum_ids": [1, 2, 3, 61],
+    "forum_digest_ist": "09:00",
+    "forum_topics": ["travel", "flying", "plushie", "flower", "private island", "airstrip", "xanax", "ecstasy", "happy jump",
+                     "candy", "gym", "shoplifting", "binder", "organized crime", "OC", "stock", "bank", "update", "bug"],
     "market_every_min": 30,
     "watchlist": ["Xanax", "Ecstasy", "Lollipop", "Box of Chocolates", "Bag of Bon Bons", "Energy Drink",
                   "Camel Plushie", "Panda Plushie", "Lion Plushie", "Dahlia", "Orchid", "Ceibo Flower", "Edelweiss"],
@@ -669,6 +676,152 @@ def sync_personalstats(state):
     return True
 
 
+# ---------------------------------------------------------------- forum tracker and guide reader
+FORUM_URL = "https://api.torn.com/v2/forum"
+GUIDES, ANNOUNCEMENTS = 61, 1
+FORUM_EVERY_S = 3600
+GUIDE_PAGES_MAX = 80  # backfill stops here even if Torn keeps returning pages
+
+
+def forum_threads(fid, to=None):
+    return forum.parse_threads(torn(f"{FORUM_URL}/{fid}/threads?limit=100&sort=DESC" + (f"&to={to}" if to else "")), fid, now_iso())
+
+
+def forum_posts(fid, tid, total=0):
+    """First page of a thread, plus the last page when it is longer than one page (20 posts)."""
+    rows = forum.parse_posts(torn(f"{FORUM_URL}/{tid}/posts?offset=0"), fid, tid, now_iso())
+    if total > 40:
+        time.sleep(0.6)
+        seen = {p["post_id"] for p in rows}
+        last = forum.parse_posts(torn(f"{FORUM_URL}/{tid}/posts?offset={total - 20}"), fid, tid, now_iso())
+        rows += [p for p in last if p["post_id"] not in seen]
+    return rows
+
+
+def forum_scan(fs, cfg):
+    """Hourly: thread lists -> forum_threads, and an alert for each new announcement."""
+    rows, errors = [], []
+    for fid in cfg["forum_ids"]:
+        try:
+            got = forum_threads(fid)
+        except Exception as e:
+            errors.append(f"{fid}: {e}")
+            continue
+        rows += got
+        if fid == ANNOUNCEMENTS and got:
+            newest = max(t["thread_id"] for t in got)
+            if fs.get("ann_id"):  # the first scan only sets the starting point
+                for t in sorted(got, key=lambda t: t["thread_id"]):
+                    if t["thread_id"] > fs["ann_id"]:
+                        telegram(f"New Torn announcement: {t['title']}\n{forum.link(fid, t['thread_id'])}")
+            fs["ann_id"] = max(newest, fs.get("ann_id") or 0)
+        time.sleep(0.6)
+    bq_load("forum_threads", rows)
+    if not rows:
+        raise RuntimeError("; ".join(errors) or "no threads returned")
+    return errors
+
+
+def guide_step(fs, cfg, deadline):
+    """Reads the guides forum a little each hour: first every thread title, then the text of the best guides."""
+    if not fs.get("guides_listed") and time.time() < deadline:
+        rows = forum_threads(GUIDES, fs.get("guide_to"))
+        bq_load("forum_threads", rows)
+        times = [r["last_post_at"] for r in rows if r["last_post_at"]]
+        oldest = int(datetime.datetime.fromisoformat(min(times)).timestamp()) if times else None
+        fs["guide_pages"] = fs.get("guide_pages", 0) + 1
+        stuck = oldest is None or (fs.get("guide_to") and oldest >= fs["guide_to"])
+        if stuck or len(rows) < 2 or fs["guide_pages"] >= GUIDE_PAGES_MAX:
+            fs["guides_listed"] = True
+        else:
+            fs["guide_to"] = oldest
+    tried = fs.setdefault("guide_tried", [])
+    todo = bq_query(f"""SELECT forum_id, thread_id, title, author_id, rating, views FROM {T}.forum_guides`
+                        WHERE NOT text_read ORDER BY rating DESC, views DESC LIMIT 300""")
+    todo = [g for g in todo if g["thread_id"] not in tried]
+    todo.sort(key=lambda g: not forum.matches(g["title"], cfg["forum_topics"]))  # your topics first, best rated within
+    posts, done, fails = [], [], fs.setdefault("guide_fails", {})
+    for g in todo[:5]:
+        if time.time() > deadline:
+            break
+        try:
+            page = forum_posts(g["forum_id"], g["thread_id"])
+        except Exception as e:
+            print("guide", g["thread_id"], e)
+            key = str(g["thread_id"])
+            fails[key] = fails.get(key, 0) + 1
+            if fails[key] >= 3:  # give up, so one broken guide can't hold up the rest
+                done.append(g["thread_id"])
+            continue
+        done.append(g["thread_id"])
+        opening, _ = forum.opening_and_best(page)
+        # long guides continue in the author's own next posts
+        posts += [p for p in page if p is opening or (p["author_id"] and p["author_id"] == g["author_id"])]
+        time.sleep(0.6)
+    bq_load("forum_posts", posts)
+    fs["guide_tried"] = (tried + done)[-2000:]
+
+
+def forum_digest(fs, cfg, deadline):
+    trending = bq_query(f"SELECT * FROM {T}.forum_trending`")
+    top, topical = forum.choose(trending, cfg["forum_topics"], 6)
+    if not top:
+        return False
+    day_ago = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)
+    guides = [r for r in trending if r["forum_id"] == GUIDES and r["created_at"] and r["created_at"] >= day_ago][:5]
+    posts = {}
+    for r in top:
+        if time.time() > deadline:
+            break
+        try:
+            posts[r["thread_id"]] = forum_posts(r["forum_id"], r["thread_id"], r["posts"])
+        except Exception as e:
+            print("thread", r["thread_id"], e)
+        time.sleep(0.6)
+    for part in forum.split_message(forum.digest_text(top, topical, guides, posts, fs.get("names") or {})):
+        telegram(part)
+    fs["digest_day"] = datetime.datetime.now(IST).date().isoformat()
+    try:
+        bq_load("forum_posts", [p for rows in posts.values() for p in rows])
+    except Exception as e:  # already sent, so a storage problem must not send it again
+        print("forum posts:", e)
+    return True
+
+
+def sync_forum(cfg, budget_s=35):
+    """Runs last in the 5-minute job with its own state file, so a forum problem can't touch the rest of the tracker."""
+    now, today = time.time(), datetime.datetime.now(IST).date().isoformat()
+    deadline = now + budget_s
+    fs = gcs_get("forum.json", {})
+    # the first digest goes out right after a deploy, later ones from your chosen time
+    digest_due = fs.get("digest_day") != today and (not fs.get("digest_day") or at_ist(cfg["forum_digest_ist"], 720))
+    scan_due = now - fs.get("last_scan", 0) >= FORUM_EVERY_S
+    if not scan_due and not (digest_due and now - fs.get("last_digest_try", 0) >= 1800):
+        return None
+    try:
+        if scan_due:
+            fs["last_scan"] = now
+            if not fs.get("names"):
+                cats = torn(f"{FORUM_URL}/categories").get("categories") or []
+                fs["names"] = {str(c.get("id")): c.get("title") for c in cats if c.get("title")}
+            errors = forum_scan(fs, cfg)
+            if errors:
+                print("forum scan:", errors)
+        if digest_due:
+            fs["last_digest_try"] = now
+            forum_digest(fs, cfg, deadline)
+        elif scan_due:
+            guide_step(fs, cfg, deadline)
+    except Exception as e:
+        if fs.get("error_day") != today:  # say it once a day, not every hour
+            telegram(f"Forum tracker problem: {str(e)[:300]}")
+            fs["error_day"] = today
+        raise
+    finally:
+        gcs_put("forum.json", fs)
+    return True
+
+
 # ---------------------------------------------------------------- web plumbing
 @app.after_request
 def cors(resp):
@@ -932,7 +1085,12 @@ def api_config():
                     pass
     if isinstance(body.get("dated_goals"), list):
         cfg["dated_goals"] = [str(x).strip()[:80] for x in body["dated_goals"] if str(x).strip()][:20]
-    for k in ("goal_check_ist", "bedtime_ist"):
+    if isinstance(body.get("forum_ids"), list):
+        ids = [int(x) for x in body["forum_ids"] if re.fullmatch(r"\d{1,4}", str(x))][:8]
+        cfg["forum_ids"] = list(dict.fromkeys(ids)) or DEFAULT_CFG["forum_ids"]
+    if isinstance(body.get("forum_topics"), list):
+        cfg["forum_topics"] = [str(x).strip()[:40] for x in body["forum_topics"] if str(x).strip()][:60]
+    for k in ("goal_check_ist", "bedtime_ist", "forum_digest_ist"):
         if re.fullmatch(r"\d{1,2}:\d{2}", str(body.get(k, ""))):
             cfg[k] = body[k]
     if body.get("overnight_trip"):
@@ -1061,6 +1219,11 @@ def task_track():
 
     if json.dumps(state, sort_keys=True) != before:
         gcs_put("state.json", state)
+    if time.time() - now < 60:  # leave room inside the 120 s request limit
+        try:
+            sync_forum(cfg)
+        except Exception as e:
+            errors.append(f"forum: {e}")
     if errors:
         print("track errors:", errors)
     return jsonify(ok=not errors, alerts=sent, market_rows=len(rows), log_rows=log_rows, log=state.get("log"), errors=errors)

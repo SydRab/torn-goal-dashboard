@@ -31,3 +31,13 @@ The tracker also loads `item_values` (every item's market value, daily) and send
 ## Goals scorecard and reminders
 
 Targets live in `config.json` (Settings → Goals and reminders): daily nerve, energy, Xanax and travel profit, plus dated goals written as `<what> <number> by YYYY-MM-DD` (`total stats`, a battle stat, `level`, `nerve`, or `<crime> skill`). `goals_daily` and `crime_skills` views supply actuals; `/api/goals` adds pace and projection. Reminders: energy full in 30 min, nerve full while in Torn, landed, not in an OC (every 6 h), OC ready within the hour, evening goal check, and an overnight-run "leave by" reminder timed so the outbound lands before bedtime (return flies while you sleep). OC status changes are logged to `oc_status`.
+
+## Forum summary and guide reader
+
+`server/forum.py` parses and formats; `sync_forum` in `main.py` runs it at the end of the 5-minute job, hourly, with its own state file (`forum.json`), so a forum problem can't affect the rest of the tracker. It uses Torn's API v2 forum endpoints with the same key.
+
+- **Hourly:** thread lists of the followed forums go to `forum_threads`. A new thread in Announcements is sent to Telegram.
+- **Daily (default 09:00 IST, first one right after a deploy):** the 6 threads with the most new replies, each with the start of the opening post and the most-liked reply it read (first and last page), then other active threads that match your topics, then new guides. It quotes posts; it doesn't reword them.
+- **Guide reader:** lists all of Tutorials & Guides one page an hour, then saves the text of up to 5 guides an hour to `forum_posts`, your topics first and then by rating. `forum_guides` shows what has been read.
+
+Change the time, forums and topics in Settings → Forum summary. If Torn's reply can't be read, Telegram gets one message a day with the reason.

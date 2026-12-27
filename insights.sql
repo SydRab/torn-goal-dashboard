@@ -256,3 +256,42 @@ SELECT IF(d.origin = 1, d.dest, d.origin) country_id,
 FROM d LEFT JOIN f ON f.ts = d.ts AND d.origin = 1
 WHERE d.method = 'standard' AND d.ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 30 DAY)
 GROUP BY 1;
+
+-- FORUM: hourly thread lists and the text of posts the tracker has read.
+CREATE TABLE IF NOT EXISTS `torn-tracker-518400.torn.forum_threads` (
+  ts TIMESTAMP, forum_id INT64, thread_id INT64, title STRING, author STRING, author_id INT64,
+  posts INT64, views INT64, rating INT64, created_at TIMESTAMP, last_post_at TIMESTAMP)
+PARTITION BY DATE(ts);
+
+CREATE TABLE IF NOT EXISTS `torn-tracker-518400.torn.forum_posts` (
+  ts TIMESTAMP, forum_id INT64, thread_id INT64, post_id INT64, author STRING, author_id INT64,
+  is_topic BOOL, likes INT64, dislikes INT64, created_at TIMESTAMP, content STRING)
+PARTITION BY DATE(ts);
+
+-- New replies per thread over the last 24 hours. Until there is a day of history, older threads get their
+-- lifetime average per day instead (estimated = TRUE).
+CREATE OR REPLACE VIEW `torn-tracker-518400.torn.forum_trending` AS
+WITH s AS (
+  SELECT *, TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 24 HOUR) day_ago
+  FROM `torn-tracker-518400.torn.forum_threads` WHERE ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 48 HOUR)
+), t AS (
+  SELECT thread_id, ANY_VALUE(day_ago) day_ago,
+    ARRAY_AGG(STRUCT(ts, forum_id, title, author, posts, views, rating, created_at, last_post_at) ORDER BY ts DESC LIMIT 1)[OFFSET(0)] cur,
+    ARRAY_AGG(IF(ts <= day_ago, posts, NULL) IGNORE NULLS ORDER BY ts DESC LIMIT 1)[SAFE_OFFSET(0)] posts_day_ago,
+    ARRAY_AGG(posts ORDER BY ts LIMIT 1)[OFFSET(0)] posts_first_seen
+  FROM s GROUP BY thread_id
+), h AS (SELECT MIN(ts) <= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 20 HOUR) has_day FROM s)
+SELECT thread_id, cur.forum_id, cur.title, cur.author, cur.posts, cur.views, cur.rating, cur.created_at, cur.last_post_at,
+  CASE WHEN posts_day_ago IS NOT NULL THEN cur.posts - posts_day_ago
+       WHEN cur.created_at >= day_ago THEN cur.posts
+       WHEN has_day THEN cur.posts - posts_first_seen
+       ELSE cur.posts / GREATEST(TIMESTAMP_DIFF(CURRENT_TIMESTAMP(), cur.created_at, HOUR) / 24, 1) END growth,
+  posts_day_ago IS NULL AND IFNULL(cur.created_at < day_ago, TRUE) AND NOT has_day estimated
+FROM t CROSS JOIN h WHERE cur.ts >= day_ago AND IFNULL(cur.last_post_at >= day_ago, TRUE);
+
+-- Every known thread in Tutorials & Guides, latest numbers, and whether its text is saved in forum_posts.
+CREATE OR REPLACE VIEW `torn-tracker-518400.torn.forum_guides` AS
+SELECT t.* EXCEPT (ts), t.ts last_seen, p.thread_id IS NOT NULL text_read
+FROM (SELECT * FROM `torn-tracker-518400.torn.forum_threads` WHERE forum_id = 61
+      QUALIFY ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY ts DESC) = 1) t
+LEFT JOIN (SELECT DISTINCT thread_id FROM `torn-tracker-518400.torn.forum_posts`) p USING (thread_id);
