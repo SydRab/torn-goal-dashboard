@@ -125,3 +125,24 @@ def test_failure_is_told_once_a_day(world, monkeypatch):
         world["files"]["forum.json"]["last_scan"] = 0
     assert len(world["sent"]) == 1 and "access level" in world["sent"][0]
 
+
+
+def test_forum_page_shows_saved_text_and_guide_progress(monkeypatch):
+    def query(sql, params=()):
+        if "forum_trending" in sql:
+            return [trend(5, 40), trend(6, 30)]
+        if "COUNTIF" in sql:
+            return [{"known": 100, "n_read": 1}]
+        if "JOIN" in sql:
+            return [{"forum_id": 61, "thread_id": 9, "title": "Guide", "author": "Ann", "rating": 50, "content": "Step one."}]
+        if "WHERE forum_id = 1" in sql:
+            return [{"forum_id": 1, "thread_id": 3, "title": "Patch", "created_at": None}]
+        return [{"thread_id": 5, "post_id": 1, "author_id": 7, "is_topic": True, "likes": 3, "dislikes": 0, "content": "Opening text"},
+                {"thread_id": 5, "post_id": 2, "author_id": 8, "is_topic": False, "likes": 9, "dislikes": 0, "content": "A reply that is long enough."}]
+    monkeypatch.setattr(main, "bq_query", query)
+    monkeypatch.setattr(main, "gcs_get", lambda n, d: {"names": {"2": "General Discussion"}, "last_scan": 1})
+    page = main.forum_page(main.DEFAULT_CFG)
+    first, second = page["top"]
+    assert (first["text"], first["reply_likes"], first["forum"]) == ("Opening text", 9, "General Discussion")
+    assert second["text"] is None  # not saved yet, so only the title shows
+    assert page["guides_read"] == 1 and page["guides"][0]["url"].endswith("f=61&t=9") and page["announcements"][0]["at"] is None

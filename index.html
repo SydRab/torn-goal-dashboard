@@ -99,6 +99,11 @@ svg{display:block;width:100%}
   <div class="scroll" style="margin-top:8px"><table id="trvTbl"></table></div></div>
 </section>
 
+<section id="forum">
+  <div class="card"><h2>Forum summary</h2><p class="mut" id="forumInfo">Busiest Torn threads now.</p><div id="forumTop" class="mut">Loading…</div></div>
+  <div class="card" style="margin-top:12px"><h2>Guides read</h2><p class="mut" id="guideInfo"></p><div id="forumGuides"></div></div>
+</section>
+
 <section id="settings">
   <div class="card"><h2>Connection</h2>
   <div class="form">
@@ -202,13 +207,15 @@ let GOALS=null,OC=null;
 async function refreshGoals(){try{const d=await api('/api/goals');GOALS=d.goals;OC=d.oc}catch(e){console.log(e)}}
 let PLAN=null,planErr='';
 async function refreshPlan(){try{PLAN=(await api('/api/plan')).plan;planErr=''}catch(e){planErr=e.message}}
+let FORUM=null,forumErr='';
+async function refreshForum(){try{FORUM=(await api('/api/forum')).forum;forumErr=''}catch(e){forumErr=e.message}}
 async function loadConfig(){try{C={...C,...(await api('/api/config')).config};fillCfg()}catch(e){console.log(e)}}
 let lastSlow=0;
 async function refreshAll(force){
   if(!server||!pw){setStatus('Connect in Settings','warn');render();return}
   try{
     setStatus('Refreshing…');await Promise.all([refreshLive(),loadChecks()]);
-    if(force||Date.now()-lastSlow>5*60000){lastSlow=Date.now();await Promise.all([refreshHistory(),refreshMarket(),loadConfig(),refreshGoals(),refreshPlan()])}
+    if(force||Date.now()-lastSlow>5*60000){lastSlow=Date.now();await Promise.all([refreshHistory(),refreshMarket(),loadConfig(),refreshGoals(),refreshPlan(),refreshForum()])}
     setStatus('Live · '+new Date().toLocaleTimeString(),'good');
   }catch(e){setStatus(e.message,'bad')}
   render();checkAlerts();
@@ -295,7 +302,7 @@ function notify(t,b){
 }
 
 /* ---------- render ---------- */
-const TABS=[['now','Now'],['goals','Goals'],['today','Today'],['money','Money & bank'],['market','Market flips'],['stocks','Stocks'],['travel','Travel'],['settings','Settings']];
+const TABS=[['now','Now'],['goals','Goals'],['today','Today'],['money','Money & bank'],['market','Market flips'],['stocks','Stocks'],['travel','Travel'],['forum','Forum'],['settings','Settings']];
 function tab(id){document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===id));document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('on',b.dataset.t===id));LS.set('tab',id);if(id==='goals')drawChart()}
 $('nav').innerHTML=TABS.map(([id,n])=>`<button data-t="${id}">${n}</button>`).join('');
 $('nav').addEventListener('click',e=>{const t=e.target.dataset.t;if(t)tab(t)});
@@ -305,7 +312,7 @@ function bar(cur,max,col){const p=max?Math.min(100,cur/max*100):0;return `<div c
 const recHTML=()=>recs().map(r=>`<div class="rec p${r.p}"><div><b>${esc(r.t)}</b><span class="mut">${esc(r.d)}</span></div></div>`).join('')||'<p class="mut">Nothing urgent.</p>';
 
 function render(){
-  $('recs').innerHTML=recHTML();renderPlan();
+  $('recs').innerHTML=recHTML();renderPlan();renderForum();
   renderChecklist();renderCrimes();renderMkt();renderTravel();
   if(!U)return;
   const b=U.bars||{},cd=U.cooldowns||{};
@@ -323,6 +330,17 @@ function renderPlan(){
   $('dayPlan').innerHTML=(PLAN.progress||[]).map(x=>`<div class="row"><span>${esc(x.label)} today</span><b class="${x.done?'good':''}">${esc(x.text)}</b></div>`).join('')+
     `<div class="scroll" style="margin-top:8px"><table><tr><th>Time (IST)</th><th>Do</th></tr>${(PLAN.steps||[]).map(s=>`<tr><td style="white-space:nowrap;vertical-align:top">${at(s.at)}</td><td style="white-space:normal">${s.kind==='jump'||s.kind==='oc'?`<b>${esc(s.text)}</b>`:esc(s.text)}</td></tr>`).join('')||'<tr><td colspan="2">Nothing fits before you sleep.</td></tr>'}</table></div>`+
     [PLAN.candy,PLAN.island].filter(Boolean).map(x=>`<p class="mut">${esc(x)}</p>`).join('');
+}
+function renderForum(){
+  if(!FORUM){$('forumTop').textContent=forumErr?'No forum data: '+forumErr:'The summary loads with the next refresh after the server update.';return}
+  const F=FORUM,a=x=>`<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title)}</a>`;
+  const item=x=>`<div style="padding:10px 0;border-bottom:1px solid #262c31"><b>${a(x)}</b><div class="mut">${esc(x.forum)} · ${x.estimated?'about ':'+'}${fmtN(x.growth)} replies a day · ${fmtN(x.posts)} in total</div>${x.text?`<div style="margin-top:4px">${esc(x.text)}</div>`:''}${x.reply?`<div class="mut" style="margin-top:4px">Top reply (${fmtN(x.reply_likes)} likes): ${esc(x.reply)}</div>`:''}</div>`;
+  const list=(h,rows)=>rows.length?`<h3 style="margin-top:14px">${h}</h3>${rows.map(item).join('')}`:'';
+  $('forumInfo').textContent=`Busiest Torn threads now${F.scanned_at?', checked at '+new Date(F.scanned_at*1000).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'numeric',minute:'2-digit'})+' IST':''}. Post text is added with the daily Telegram summary at ${F.digest_ist} IST, so newer threads may show only a title.`;
+  $('forumTop').className='';
+  $('forumTop').innerHTML=(F.announcements.length?`<h3>Latest announcements</h3>${F.announcements.map(x=>`<div class="row"><span>${a(x)}</span><span class="mut">${x.at?new Date(x.at*1000).toLocaleDateString('en-IN',{timeZone:'Asia/Kolkata',day:'numeric',month:'short'}):''}</span></div>`).join('')}`:'')+list('Most active',F.top)+list('On your topics',F.topical)||'<p class="mut">No threads saved yet.</p>';
+  $('guideInfo').textContent=`${fmtN(F.guides_read)} of ${fmtN(F.guides_known)} known guides read so far. Up to 5 more are read each hour. Newest first.`;
+  $('forumGuides').innerHTML=F.guides.map(x=>`<div style="padding:10px 0;border-bottom:1px solid #262c31"><b>${a(x)}</b><div class="mut">${x.author?'By '+esc(x.author)+' · ':''}rating ${fmtN(x.rating)}</div><div style="margin-top:4px">${esc(x.text)}</div></div>`).join('')||'<p class="mut">None read yet. The reader starts within an hour of the first daily summary.</p>';
 }
 function renderScorecard(){
   if(!GOALS){$('scorecard').textContent='No goal data yet. It loads with the next refresh after the server update.';return}
