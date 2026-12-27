@@ -39,6 +39,7 @@ TASK_TOKEN = secret("TASK_TOKEN")
 TG_TOKEN = secret("TELEGRAM_BOT_TOKEN")
 TG_CHAT = secret("TELEGRAM_CHAT_ID")
 
+CRIME_GOALS = ["graffiti skill 35 by 2027-01-03", "graffiti skill 50 by 2027-01-15", "shoplifting skill 30 by 2027-01-15"]
 DEFAULT_CFG = {
     "using_xanax": False,
     "cash_max": 200000,
@@ -48,7 +49,7 @@ DEFAULT_CFG = {
     "sell_list": [],      # items you hold and want a sell-high alert for
     # goals scorecard: daily targets per IST day, plus dated goals as "<what> <target> by YYYY-MM-DD"
     "targets": {"nerve_day": 125, "energy_day": 400, "jump_day": 1, "xanax_day": 0, "travel_profit_day": 2000000},
-    "dated_goals": ["total stats 4500 by 2027-01-03", "shoplifting skill 25 by 2027-01-06"],
+    "dated_goals": ["total stats 4500 by 2027-01-03", *CRIME_GOALS],
     "island_until": "",          # rented private island with airstrip and pilot: "YYYY-MM-DD HH:MM" IST, blank = none
     "plan_ist": "12:00",         # the plan is sent when you wake up; this is the fallback if no wake-up is seen by then
     "goal_check_ist": "21:00",   # evening Telegram: what's still behind today
@@ -156,7 +157,7 @@ def get_cfg():
     return cfg
 
 
-SETTINGS_V = 1  # bump together with new values below to change saved settings once on the next deploy
+SETTINGS_V = 2  # bump together with new values below to change saved settings once on the next deploy
 SELL_SEED = ["Tribulus Omanense", "Camel Plushie", "Shark Fin", "Binder"]  # what the log shows you selling most, plus Binder
 ISLAND_SEED = "2027-01-03 19:30"
 TARGET_SEED = {"nerve_day": 125, "energy_day": 400, "jump_day": 1, "xanax_day": 0, "travel_profit_day": 3000000}
@@ -164,18 +165,23 @@ STATS_GOAL_SEED = "total stats 4500 by 2027-01-03"
 
 
 def update_saved_settings(state):
-    """Island-week goals, written into the saved settings once. Later edits in Settings are never overwritten."""
-    if state.get("settings_v") == SETTINGS_V:
+    """New goals, written into the saved settings once per version. Later edits in Settings are never overwritten."""
+    done = state.get("settings_v") or 0
+    if done >= SETTINGS_V:
         return
     saved = gcs_get("config.json", {})
     if not saved:  # a failed read looks the same as no settings, and writing now could wipe them: try next run
         return
-    old = saved.get("sell_list") or []
-    saved["sell_list"] = [*old, *(x for x in SELL_SEED if x.lower() not in {str(o).lower() for o in old})]
-    saved["island_until"] = ISLAND_SEED
-    saved["targets"] = {**(saved.get("targets") or {}), **TARGET_SEED}
     goals = saved.get("dated_goals") or DEFAULT_CFG["dated_goals"]
-    saved["dated_goals"] = [STATS_GOAL_SEED, *(g for g in goals if not str(g).lower().startswith("total stats"))]
+    if done < 1:  # island week
+        old = saved.get("sell_list") or []
+        saved["sell_list"] = [*old, *(x for x in SELL_SEED if x.lower() not in {str(o).lower() for o in old})]
+        saved["island_until"] = ISLAND_SEED
+        saved["targets"] = {**(saved.get("targets") or {}), **TARGET_SEED}
+        goals = [STATS_GOAL_SEED, *(g for g in goals if not str(g).lower().startswith("total stats"))]
+    # crime plan: shoplifting 25 was reached on 26 Dec
+    goals = [g for g in goals if not str(g).lower().startswith(("shoplifting skill", "graffiti skill"))]
+    saved["dated_goals"] = [*goals, *CRIME_GOALS]
     gcs_put("config.json", saved)
     state["settings_v"] = SETTINGS_V
 
