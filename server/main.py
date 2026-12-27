@@ -51,6 +51,7 @@ DEFAULT_CFG = {
     "targets": {"nerve_day": 125, "energy_day": 400, "jump_day": 1, "xanax_day": 0, "travel_profit_day": 2000000},
     "dated_goals": ["total stats 4500 by 2027-01-03", *CRIME_GOALS],
     "island_until": "",          # rented private island with airstrip and pilot: "YYYY-MM-DD HH:MM" IST, blank = none
+    "xanax_stack": "",           # day a Xanax stack starts, "YYYY-MM-DD" IST: 4 Xanax, then one big candy jump. Blank = none
     "plan_ist": "12:00",         # the plan is sent when you wake up; this is the fallback if no wake-up is seen by then
     "goal_check_ist": "21:00",   # evening Telegram: what's still behind today
     "bedtime_ist": "23:30",      # overnight run: outbound must LAND before this (you buy awake), return flies while you sleep
@@ -157,11 +158,12 @@ def get_cfg():
     return cfg
 
 
-SETTINGS_V = 2  # bump together with new values below to change saved settings once on the next deploy
+SETTINGS_V = 3  # bump together with new values below to change saved settings once on the next deploy
 SELL_SEED = ["Tribulus Omanense", "Camel Plushie", "Shark Fin", "Binder"]  # what the log shows you selling most, plus Binder
 ISLAND_SEED = "2027-01-03 19:30"
 TARGET_SEED = {"nerve_day": 125, "energy_day": 400, "jump_day": 1, "xanax_day": 0, "travel_profit_day": 3000000}
 STATS_GOAL_SEED = "total stats 4500 by 2027-01-03"
+STACK_SEED = "2026-12-28"
 
 
 def update_saved_settings(state):
@@ -179,9 +181,11 @@ def update_saved_settings(state):
         saved["island_until"] = ISLAND_SEED
         saved["targets"] = {**(saved.get("targets") or {}), **TARGET_SEED}
         goals = [STATS_GOAL_SEED, *(g for g in goals if not str(g).lower().startswith("total stats"))]
-    # crime plan: shoplifting 25 was reached on 26 Dec
-    goals = [g for g in goals if not str(g).lower().startswith(("shoplifting skill", "graffiti skill"))]
-    saved["dated_goals"] = [*goals, *CRIME_GOALS]
+    if done < 2:  # crime plan: shoplifting 25 was reached on 26 Dec
+        goals = [g for g in goals if not str(g).lower().startswith(("shoplifting skill", "graffiti skill"))]
+        goals = [*goals, *CRIME_GOALS]
+    saved["dated_goals"] = goals
+    saved["xanax_stack"] = STACK_SEED
     gcs_put("config.json", saved)
     state["settings_v"] = SETTINGS_V
 
@@ -435,6 +439,8 @@ def timed_reminders(state, cfg, u, oc):
     r = state.setdefault("reminders", {})
     if at_ist(cfg.get("goal_check_ist", "21:00"), 180) and r.get("goal_check") != day:
         behind, _ = behind_today(cfg)
+        if stack_taken(state) is not None:
+            behind = [b for b in behind if b[0] not in STACK_PAUSES]
         if behind:
             telegram("Goal check, still behind today:\n" + "\n".join(
                 f"{n}: {fm.format(a)} of {fm.format(tg)}" for n, a, tg, fm in behind))
@@ -446,7 +452,8 @@ def timed_reminders(state, cfg, u, oc):
     one_way = overnight_one_way_min(dest, cfg)
     leave = leave_by_ist(cfg.get("bedtime_ist", "23:30"), one_way + 15)  # 15 min to buy and turn around
     if leave and at_ist(leave, 60) and r.get("overnight") != day:
-        if not flying:
+        big_jump = stack_taken(state) == plan.STACK and max((u.get("cooldowns") or {}).get(k) or 0 for k in ("drug", "booster")) < 7 * 3600
+        if not flying and not big_jump:  # the stack jump needs you in Torn
             telegram(f"Overnight run: leave for {dest} by {leave} IST. You land about 15 minutes before your "
                      f"{cfg.get('bedtime_ist', '23:30')} bedtime: buy, start the return flight, then sleep while it flies home.")
             sent += 1
@@ -537,6 +544,7 @@ MESSAGES = {
     "drug": "Drug cooldown is clear.",
     "edu": "No course running. Enroll in the next one.",
     "landed": "You're home. List what you bought, spend nerve, then gym. Save the energy if a candy jump is close. Fly again within 20 minutes.",
+    "landed_stack": "You're home. List what you bought and spend nerve. Don't train or attack: you're stacking energy.",
     "energy_soon": "Energy is full in under 30 minutes. Plan your gym session.",
     "no_oc": "You're not in an organized crime. Join one on the faction OC page.",
     "oc_soon": "Your OC is ready within the hour. Stay in Torn, don't fly.",
@@ -1056,7 +1064,8 @@ def travel_runs(cfg, cap=None, cash=None, speed=1.0):
         print("travel profile:", e)
         prof, rates = {}, {}
     seen_cap = next((p["capacity_seen"] for p in prof.values() if p.get("capacity_seen")), None)
-    cap = int(cap or (seen_cap or 10) + (AIRSTRIP_SLOTS if island else 0))
+    base = int(cap or seen_cap or 10)  # a typed capacity is the normal one too, so the island slots still go on top
+    cap = base + (AIRSTRIP_SLOTS if island else 0)
     out = []
     for code, o in (foreign.get("stocks") or {}).items():
         if code not in FLY:
@@ -1094,7 +1103,7 @@ def travel_runs(cfg, cap=None, cash=None, speed=1.0):
                         "affordable": None if cash is None else cash >= it["cost"] * cap + ticket,
                         "time_est": not measured, "age": age})
     out.sort(key=lambda x: -x["hr"])
-    return out, {"capacity": cap, "capacity_seen": seen_cap, "island_until": cfg.get("island_until") if island else None}
+    return out, {"capacity": cap, "capacity_base": base, "capacity_seen": seen_cap, "island_until": cfg.get("island_until") if island else None}
 
 
 @app.route("/api/travel", methods=["GET", "OPTIONS"])
@@ -1113,6 +1122,90 @@ def api_travel():
 # ---------------------------------------------------------------- day plan and its reminders
 WAKE_GAP_S = 4.5 * 3600   # this long without any action counts as sleep
 AWAKE_S = 14 * 3600
+STACK_PAUSES = ("Candy jump", "Candy jumps", "Energy trained")
+
+
+def stack_taken(state):
+    """Xanax taken so far while a stack is running, else None."""
+    s = state.get("stack") or {}
+    return s["taken"] if s.get("on") else None
+
+
+def track_stack(state, cfg, u):
+    """Starts and ends the Xanax stack, and counts the doses. Returns a message when it ends, else None.
+
+    Normal energy stops at 100 and each Xanax adds 250, so the energy bar itself shows how many were taken."""
+    key, now = str(cfg.get("xanax_stack") or ""), time.time()
+    s = state.get("stack") or {}
+    if s.get("key") != key:
+        s = state["stack"] = {"key": key, "on": False, "done": not key, "taken": 0}
+    if s["done"]:
+        return None
+    energy = ((u.get("bars") or {}).get("energy") or {}).get("current")
+    if energy is None:
+        return None
+    if not s["on"]:
+        start = datetime.datetime.strptime(key, "%Y-%m-%d").replace(tzinfo=IST).timestamp()
+        # it waits for your wake-up that day, so a small jump the night before still gets its reminders
+        s["on"] = now >= start and ((state.get("woke_at") or 0) >= start or now >= start + 12 * 3600 or energy >= 250)
+        if not s["on"]:
+            return None
+    s["taken"] = max(s["taken"], min(plan.STACK, int(energy // 250)))
+    if not s["taken"] or energy >= (750 if s["taken"] >= plan.STACK else 250):
+        return None
+    s["on"], s["done"] = False, True
+    if (u.get("status") or {}).get("state") == "Hospital" and energy < 100:
+        return "Your stacked energy is gone and you're in hospital, which looks like an overdose. The stack is off and your normal plan is back."
+    if s["taken"] >= plan.STACK:
+        return "Xanax stack finished. The Goals tab shows your new stats within 5 minutes. Your normal plan is back."
+    return "Your stacked energy was spent, so the Xanax stack is off. To start another, set a new date in Settings."
+
+
+def stack_reminders(r, live, u, now):
+    """One message per Xanax when the drug cooldown clears, then a heads-up and the window for the final jump."""
+    taken, home = live["stack"], live["place"] == "home"
+    if (u.get("status") or {}).get("state") in ("Hospital", "Jail"):
+        return 0
+    online = now - (to_int((u.get("last_action") or {}).get("timestamp")) or 0) < 900
+    if taken < plan.STACK:
+        if live["drug_at"] > now + 60:
+            return 0
+        mark = [taken, home]
+        again = r.get("pill") == mark and not r.get("pill_nag") and online and now - r["pill_at"] >= 3600
+        if r.get("pill") == mark and not again:
+            return 0
+        n = f"Xanax {taken + 1} of {plan.STACK}"
+        if home:
+            text = f"Take {n} now."
+            if not taken:
+                text = (f"Xanax stack starts now. Train the energy you have first, then take {n}. You need {plan.STACK} Xanax, "
+                        f"{plan.JUMP_CANDIES} candies and 1 Ecstasy in all.")
+            text += (f" The next step is due between {plan.clock(now + 6 * 3600)} and {plan.clock(now + 8 * 3600)}, so a UAE round trip fits. "
+                     + ("Put a Xanax in your travel inventory before you fly, in case you're still away then. " if taken + 1 < plan.STACK else "")
+                     + "No training or attacks until the final jump.")
+        else:
+            text = f"{n} is due. If you have one with you, take it from your travel inventory. If not, take it in Torn, about {plan.clock(live['home_at'])}."
+        telegram(("Still due: " if again else "") + text)
+        r["pill"], r["pill_at"], r["pill_nag"] = mark, r["pill_at"] if again else now, again
+        return 1
+    ready_at = max(live["drug_at"], live["booster_at"], live["home_at"])
+    if home and ready_at <= now + 60:
+        first = not r.get("big_on")
+        if first:
+            r["big_on"], r["big_nag"] = now, False
+        again = not first and not r["big_nag"] and now - r["big_on"] >= 45 * 60
+        if first or again:
+            start = plan.next_quarter(now)
+            telegram(f"{'Still open: s' if again else 'S'}tack jump window. Don't fly yet. Start at {plan.clock(start)}: eat {plan.JUMP_CANDIES} candies, take 1 Ecstasy, "
+                     f"then train all 1,000 energy before {plan.clock(start + 900)}. {candy_line()}".strip())
+            r["big_nag"] = again
+            return 1
+    elif not r.get("big_prep"):
+        telegram(f"All {plan.STACK} Xanax are in. The stack jump opens about {plan.day_clock(ready_at, now)}. Be in Torn by then with "
+                 f"{plan.JUMP_CANDIES} candies and 1 Ecstasy, and only take a flight that's back before it. No training or attacks. {candy_line()}".strip())
+        r["big_prep"] = True
+        return 1
+    return 0
 
 
 def runs_with_stock(cfg):
@@ -1154,6 +1247,7 @@ def live_state(u, state, cfg, oc):
             "energy_full_at": now + (b.get("fulltime") or 0), "booster_at": now + (cd.get("booster") or 0),
             "drug_at": now + (cd.get("drug") or 0), "oc_at": ra if ra and ra > now else None,
             # past the usual 14 hours, or no wake-up seen yet: plan the next 8 hours
+            "stack": stack_taken(state),
             "awake_until": awake_until if awake_until > now + 3600 else now + 8 * 3600}
 
 
@@ -1185,9 +1279,12 @@ def day_plan(u, state, cfg, oc):
         if t.get(tk):
             a = today.get(key) or 0
             progress.append({"label": label, "done": a >= t[tk], "text": f"{fm.format(a)} of {fm.format(t[tk])}"})
+    if live["stack"] is not None:  # training waits for the final jump, so its daily targets would only mislead
+        progress = [{"label": "Xanax stack", "done": live["stack"] >= plan.STACK, "text": f"{live['stack']} of {plan.STACK} taken"},
+                    *(x for x in progress if x["label"] not in STACK_PAUSES)]
     end = island_end(cfg)
     return {"now": int(now), "steps": plan.build_plan(now, live, awake, sleep, meta["capacity"]), "progress": progress,
-            "jump_at": int(plan.jump_ready_at(now, live)), "candy": candy_line(),
+            "jump_at": int(plan.jump_ready_at(now, live)), "stack": live["stack"], "candy": candy_line(),
             "island": f"Island until {plan.day_clock(end, now)}, {datetime.datetime.fromtimestamp(end, IST):%d %b}: "
                       f"{meta['capacity']} slots, flights 30% shorter." if end else None}
 
@@ -1238,7 +1335,13 @@ def plan_reminders(state, cfg, u, oc, woke):
         telegram(plan.plan_text(day_plan(u, state, cfg, oc), now))
         r["day"], sent = day, sent + 1
 
-    if cfg["targets"].get("jump_day"):
+    if live["stack"] is not None:
+        if r.get("stack_key") != state["stack"]["key"]:  # a new stack starts with no reminders sent
+            for k in ("pill", "pill_at", "pill_nag", "big_on", "big_nag", "big_prep"):
+                r.pop(k, None)
+            r["stack_key"] = state["stack"]["key"]
+        sent += stack_reminders(r, live, u, now)
+    elif cfg["targets"].get("jump_day"):
         ready_at = max(plan.jump_ready_at(now, live), live["home_at"])
         ready = place == "home" and free and ready_at <= now + 60
         if ready:
@@ -1390,6 +1493,8 @@ def api_config():
         cfg["forum_topics"] = [str(x).strip()[:40] for x in body["forum_topics"] if str(x).strip()][:60]
     if re.fullmatch(r"(\d{4}-\d{2}-\d{2} \d{1,2}:\d{2})?", str(body.get("island_until", "x")).strip()):
         cfg["island_until"] = str(body["island_until"]).strip()
+    if re.fullmatch(r"(20\d\d-(0[1-9]|1[0-2])-([0-2]\d|3[01]))?", str(body.get("xanax_stack", "x")).strip()):
+        cfg["xanax_stack"] = str(body["xanax_stack"]).strip()
     for k in ("goal_check_ist", "bedtime_ist", "forum_digest_ist", "plan_ist"):
         if re.fullmatch(r"\d{1,2}:\d{2}", str(body.get(k, ""))):
             cfg[k] = body[k]
@@ -1461,6 +1566,13 @@ def task_track():
         state["oc_last"] = oc
 
     woke = track_wake(state, u)
+    try:
+        ended = track_stack(state, cfg, u)
+        if ended:
+            telegram(ended)
+    except Exception as e:  # for example a date that doesn't exist
+        print("stack:", e)
+    stacking = stack_taken(state) is not None
     f = flags(u, cfg, oc)
     prev = state.get("flags")
     sent = 0
@@ -1469,6 +1581,8 @@ def task_track():
         f["landed"] = bool(prev.get("flying")) and not f.get("flying") and where_now(u)[0] == "home"
         jump = bool(cfg["targets"].get("jump_day")) and f.get("energy") and f.get("booster") and not (u.get("cooldowns") or {}).get("drug")
         for k, v in f.items():
+            if stacking and k in ("energy", "energy_soon", "booster", "happy", "drug"):
+                continue  # these ask you to train or take something: the stack has its own messages
             if k in ("energy", "energy_soon", "booster") and jump:
                 continue  # the candy jump message covers these
             if k in MESSAGES and v and not prev.get(k):
@@ -1477,7 +1591,7 @@ def task_track():
                     extra = f" ({u.get('travel', {}).get('destination', '')})"
                 elif k == "cash":
                     extra = f" {money(u.get('money_onhand', 0))} on hand."
-                telegram(MESSAGES[k] + extra)
+                telegram((MESSAGES["landed_stack"] if stacking and k == "landed" else MESSAGES[k]) + extra)
                 sent += 1
     state["flags"] = f
 

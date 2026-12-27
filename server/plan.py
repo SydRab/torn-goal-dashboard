@@ -5,6 +5,8 @@ IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 JUMP_CANDIES = 48  # 48 x 30 min of booster cooldown fills Torn's 24-hour limit
 HOME_MIN = 20      # minutes at home between flights: sell, nerve, gym
 BUY_MIN = 5        # minutes abroad when the item is in stock
+STACK = 4          # Xanax in a stack: 250 energy each, up to Torn's 1,000 limit
+XANAX_GAP = 7 * 3600  # middle of the 6 to 8 hour cooldown, for doses not taken yet
 
 
 def clock(t):
@@ -45,11 +47,13 @@ def jump_ready_at(now, live):
 
 
 def build_plan(now, live, awake, sleep, cap):
-    """live: home_at, energy, energy_max, energy_full_at, booster_at, drug_at, oc_at (or None), awake_until."""
+    """live: home_at, energy, energy_max, energy_full_at, booster_at, drug_at, oc_at (or None), awake_until,
+    and stack = Xanax already taken in a running stack, or None."""
     steps, t = [], max(now, live["home_at"])
     energy_t, energy, top = now, live["energy"], live["energy_max"] or 100
     cooldown_at = max(live["booster_at"], live["drug_at"])
     jumped = False
+    stack, drug_at = live.get("stack"), live["drug_at"]
 
     def energy_at(x):
         return min(top, energy + max(0, x - energy_t) / 900 * 5)
@@ -65,7 +69,21 @@ def build_plan(now, live, awake, sleep, cap):
         leave = t + HOME_MIN * 60
         full = energy_t + max(0, top - energy) / 5 * 900
         ready = max(t, full, cooldown_at)
-        if not jumped and ready - t <= 45 * 60:  # worth a short wait: a jump is most of the day's gains
+        stack_jump = None  # when the final jump opens, once every Xanax is in
+        if stack is not None:
+            if stack < STACK and drug_at - t <= 45 * 60:
+                at, stack = max(t, drug_at), stack + 1
+                first = "Train the energy you have, then take" if stack == 1 and energy_at(at) >= 30 else "Take"
+                add(at, "xanax", f"{first} Xanax {stack} of {STACK}. No training or attacks after it.")
+                drug_at, leave = at + XANAX_GAP, max(leave, at + 5 * 60)
+            if stack >= STACK:
+                stack_jump = max(t, drug_at, live["booster_at"])
+                if stack_jump - t <= 45 * 60:
+                    at = next_quarter(stack_jump)
+                    add(at, "jump", f"Stack jump: {JUMP_CANDIES} candies, then 1 Ecstasy, then train all 1,000 energy before {clock(at + 900)}.")
+                    stack = stack_jump = None
+                    jumped, energy, energy_t, leave = True, 0, at, at + 15 * 60
+        elif not jumped and ready - t <= 45 * 60:  # worth a short wait: a jump is most of the day's gains
             at = next_quarter(ready)
             add(at, "jump", f"Candy jump: {JUMP_CANDIES} candies, then 1 Ecstasy, then train all energy before {clock(at + 900)}.")
             jumped, energy, energy_t = True, 0, at
@@ -80,6 +98,8 @@ def build_plan(now, live, awake, sleep, cap):
         def fits(r):
             """Not if the crime comes due while you're away, and only if you're awake to buy on landing."""
             home = leave + (r["mins"] + (r.get("avg_wait") or 0) + BUY_MIN) * 60
+            if stack_jump and stack_jump < live["awake_until"] and home > stack_jump + 15 * 60:
+                return False  # the stack jump needs you in Torn
             return (not oc or oc < leave or home < oc - 600) and leave + (r["one_way"] + 15) * 60 <= live["awake_until"]
 
         def span(r):
@@ -98,11 +118,21 @@ def build_plan(now, live, awake, sleep, cap):
                 t = oc + 600
                 live = {**live, "oc_at": None}
                 continue
+            if stack_jump and stack_jump < live["awake_until"]:
+                add(leave, "wait", f"Stay in Torn. No run gets you back before the stack jump at about {clock(stack_jump)}.")
+                t = stack_jump
+                continue
             break
         there = leave + run["one_way"] * 60
         home = leave + span(run)
+        due = stack is not None and stack < STACK and drug_at < home
         add(leave, "fly", f"Fly to {run['country']} for {cap} x {run['name']} (carry ${run['need_cash']:,.0f}). Land {clock(there)}, "
-                          f"home about {clock(home)}." + (" Sleep on the way back." if last else ""))
+                          f"home about {clock(home)}." + (" Sleep on the way back." if last else "")
+                          + (" Put 1 Xanax in your travel inventory first." if due else ""))
+        if due and drug_at < (there + BUY_MIN * 60 if last else home):
+            stack += 1
+            add(drug_at, "xanax", f"Take Xanax {stack} of {STACK} from your travel inventory. If you can't, take it when you land in Torn.")
+            drug_at += XANAX_GAP
         if last:
             break
         t = home

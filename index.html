@@ -137,6 +137,7 @@ svg{display:block;width:100%}
     <label>Bedtime (IST, HH:MM): the overnight outbound must land before it<input id="c_bedtime_ist"></label>
     <label>Overnight trip destination<input id="c_overnight_trip"></label>
     <label>Private island with airstrip rented until (IST, YYYY-MM-DD HH:MM, blank = none)<input id="c_island_until" placeholder="2027-01-03 19:30"></label>
+    <label>Xanax stack starts on (IST, YYYY-MM-DD, blank = none): 4 Xanax, then one 1,000-energy candy jump<input id="c_xanax_stack" placeholder="2026-12-28"></label>
     <label>Send the day plan by (IST, HH:MM) if I haven't seen you wake up<input id="c_plan_ist"></label>
   </div>
   <h3 style="margin-top:14px">Forum summary</h3>
@@ -151,7 +152,7 @@ svg{display:block;width:100%}
   <div class="card" style="margin-top:12px"><h2>This device</h2>
   <div class="form">
     <label>Refresh every (seconds, min 30)<input id="s_poll" type="number" min="30"></label>
-    <label>Travel capacity (items, blank = from your log)<input id="s_capacity" type="number"></label>
+    <label>Travel capacity without an island (items, blank = from your log)<input id="s_capacity" type="number"></label>
     <label>Flight time multiplier (1 standard, 0.7 airstrip, 0.3 business)<input id="s_speed" type="number" step="0.05"></label>
     <label>Goal level<input id="s_goalLevel" type="number"></label>
     <label>Balanced-stats goal (total)<input id="s_statGoal" type="number"></label>
@@ -173,7 +174,7 @@ const SS={get(k){try{return sessionStorage.getItem('tgd_'+k)||''}catch(e){return
 const DEFAULT_SERVER='';
 const DEF={poll:60,capacity:'',speed:1,goalLevel:15,statGoal:20000,nnb:'36,41',
  edu:['CMT2570 Fundamentals Of Computer Architecture','CMT2128 Overclocking','CMT2129 Advanced Overclocking'].join('\n')};
-let S={...DEF,...LS.get('settings',{})};if(+S.capacity===14)S.capacity='';  // 14 was the old default; blank now means 'use the capacity from your log'
+let S={...DEF,...LS.get('settings',{})};if([14,19].includes(+S.capacity))S.capacity='';  // blank means 'use the capacity from your log'. 14 was the old default; 19 is what the log says and hid the island slots
 let C={cash_max:200000,fee_pct:5,min_qty:10,market_every_min:30,using_xanax:false,watchlist:[],sell_list:[]};
 let server=LS.get('server','')||DEFAULT_SERVER;
 let pw=LS.get('pw','')||SS.get('pw');
@@ -254,10 +255,11 @@ function recs(){
   const r=[],b=U.bars||{},cd=U.cooldowns||{},tr=U.travel||{},st=stats();
   const eL=live(b.energy?.fulltime),nL=live(b.nerve?.fulltime),tl=live(tr.time_left);
   if(tr.time_left&&tl>0)r.push({p:1,t:`Flying to ${tr.destination}`,d:`Lands in ${fmtT(tl)}.`});
-  if(b.happy&&b.happy.current>b.happy.maximum)r.push({p:0,t:'Happy is above max: train now',d:`Happy ${fmtN(b.happy.current)}/${fmtN(b.happy.maximum)} drops back on the next quarter-hour tick. Dump energy into ${st.low}.`});
-  if(b.energy){if(eL<=0)r.push({p:0,t:'Energy is full: train',d:st.total<S.statGoal?`You're under ${fmtN(S.statGoal)} total, so train ${st.low} (your lowest stat).`:'Train per your plan.'});else r.push({p:2,t:`Energy full in ${fmtT(eL)}`,d:`${b.energy.current}/${b.energy.maximum}`})}
+  const stk=PLAN?.stack;  // Xanax taken in a running stack: energy is saved for one big jump
+  if(stk!=null)r.push({p:1,t:`Xanax stack: ${stk} of 4 taken`,d:stk<4?'Take the next one when the drug cooldown clears. No training or attacks until the final jump.':'Wait for both cooldowns, then do the final jump in Torn. The time is in Your plan.'});
+  if(stk==null&&b.happy&&b.happy.current>b.happy.maximum)r.push({p:0,t:'Happy is above max: train now',d:`Happy ${fmtN(b.happy.current)}/${fmtN(b.happy.maximum)} drops back on the next quarter-hour tick. Dump energy into ${st.low}.`});
+  if(stk==null&&b.energy){if(eL<=0)r.push({p:0,t:'Energy is full: train',d:st.total<S.statGoal?`You're under ${fmtN(S.statGoal)} total, so train ${st.low} (your lowest stat).`:'Train per your plan.'});else r.push({p:2,t:`Energy full in ${fmtT(eL)}`,d:`${b.energy.current}/${b.energy.maximum}`})}
   if(b.nerve){if(nL<=0)r.push({p:0,t:'Nerve is full: do crimes',d:crimeAdvice()});else r.push({p:2,t:`Nerve full in ${fmtT(nL)}`,d:crimeAdvice()})}
-  if(new Date().getUTCHours()<2){const day=(LS.get('check',{})[tct()])||{};if(checklistItems().slice(0,4).some(i=>!day[i]))r.push({p:0,t:'New TCT day: run Disposal jobs',d:'Bury waste, burn furniture, sink appliance, sink debris. Safe actions only.'})}
   if(live(cd.booster)>0)r.push({p:1,t:'Booster cooldown is active',d:`${fmtT(live(cd.booster))} left. No beer or alcohol, keep the slot for candy on jump days.`});
   if(C.using_xanax&&live(cd.drug)<=0)r.push({p:1,t:'Drug cooldown is clear',d:'Ready for your next Xanax.'});
   if(U.education_timeleft!=null&&live(U.education_timeleft)<=0&&!U.education_current)r.push({p:0,t:'No course running',d:`Enroll in ${nextCourse()||'your next course'} now. Every idle day delays the plan.`});
@@ -277,10 +279,10 @@ function recs(){
 /* ---------- in-browser alerts (Telegram alerts come from the server) ---------- */
 function alertState(){
   if(!U)return {};const b=U.bars||{},cd=U.cooldowns||{};const s={};
-  if(b.energy)s.energy=live(b.energy.fulltime)<=0;
+  const stk=PLAN?.stack!=null;if(b.energy&&!stk)s.energy=live(b.energy.fulltime)<=0;
   if(b.nerve)s.nerve=live(b.nerve.fulltime)<=0;
-  if(b.happy)s.happy=b.happy.current>b.happy.maximum;
-  s.booster=live(cd.booster)<=0;if(C.using_xanax)s.drug=live(cd.drug)<=0;
+  if(b.happy&&!stk)s.happy=b.happy.current>b.happy.maximum;
+  s.booster=!stk&&live(cd.booster)<=0;if(C.using_xanax)s.drug=live(cd.drug)<=0;
   s.edu=U.education_timeleft!=null&&live(U.education_timeleft)<=0&&!U.education_current;
   s.flying=!!U.travel&&live(U.travel.time_left)>0;s.landed=!!(prevAlert&&prevAlert.flying)&&!s.flying;
   s.bank=U.city_bank?(!U.city_bank.amount||live(U.city_bank.time_left)<=0):false;
@@ -328,7 +330,7 @@ function renderPlan(){
   const at=t=>new Date(t*1000).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',weekday:'short',hour:'numeric',minute:'2-digit'});
   $('dayPlan').className='';
   $('dayPlan').innerHTML=(PLAN.progress||[]).map(x=>`<div class="row"><span>${esc(x.label)} today</span><b class="${x.done?'good':''}">${esc(x.text)}</b></div>`).join('')+
-    `<div class="scroll" style="margin-top:8px"><table><tr><th>Time (IST)</th><th>Do</th></tr>${(PLAN.steps||[]).map(s=>`<tr><td style="white-space:nowrap;vertical-align:top">${at(s.at)}</td><td style="white-space:normal">${s.kind==='jump'||s.kind==='oc'?`<b>${esc(s.text)}</b>`:esc(s.text)}</td></tr>`).join('')||'<tr><td colspan="2">Nothing fits before you sleep.</td></tr>'}</table></div>`+
+    `<div class="scroll" style="margin-top:8px"><table><tr><th>Time (IST)</th><th>Do</th></tr>${(PLAN.steps||[]).map(s=>`<tr><td style="white-space:nowrap;vertical-align:top">${at(s.at)}</td><td style="white-space:normal">${['jump','oc','xanax'].includes(s.kind)?`<b>${esc(s.text)}</b>`:esc(s.text)}</td></tr>`).join('')||'<tr><td colspan="2">Nothing fits before you sleep.</td></tr>'}</table></div>`+
     [PLAN.candy,PLAN.island].filter(Boolean).map(x=>`<p class="mut">${esc(x)}</p>`).join('');
 }
 function renderForum(){
@@ -467,7 +469,7 @@ function renderTravel(){
   const card=(o,label)=>{const r=o.r,l=leaveIn(o);return `<div class="card" style="background:#20272c;margin-bottom:8px">
     <div class="row"><span><b>${label}: fly to ${esc(r.country)}, buy ${cap} × ${esc(r.name)}</b></span><b class="good">+${fmt$(o.value)}</b></div>
     <div class="mut">Carry ${fmt$(r.need_cash)} (items + ticket) · leave ${l<5?'<b>now</b>':'by <b>'+clock(l)+'</b> (short runs fit before then)'} · land ${clock(l+r.one_way)} · ${o.kind==='overnight'?'return flies while you sleep, home about '+clock(l+r.mins):'back '+clock(l+r.mins)}${o.runs>1?` · repeat ${o.runs}× before bed (${fmt$(r.trip)} each)`:''}${r.risk==='tight'?' · <span class="warn">stock is tight, check before leaving</span>':''}</div>${breakdown(r)}</div>`};
-  let h=`<p class="mut">Capacity ${cap}${TRVMETA.island_until?` (${TRVMETA.capacity_seen||10} + 5 from your island, flights 30% shorter until ${esc(TRVMETA.island_until)} IST)`:TRVMETA.capacity_seen?' (from your log)':''} · cash ${fmt$(cash)} · ${hrs}h until bed</p>`;
+  let h=`<p class="mut">Capacity ${cap}${TRVMETA.island_until?` (${TRVMETA.capacity_base||TRVMETA.capacity_seen||10} + 5 from your island, flights 30% shorter until ${esc(TRVMETA.island_until)} IST)`:TRVMETA.capacity_seen?' (from your log)':''} · cash ${fmt$(cash)} · ${hrs}h until bed</p>`;
   if(!opts.length)h+='<p class="bad">No profitable run fits ${fmt$(cash)} and ${hrs}h. If you have money in the vault or faction, type how much you can take in "Cash you can take".</p>';
   else{
     h+=card(opts[0],'Do this');
@@ -498,7 +500,7 @@ for(const id of ['trvHours','trvAll','trvCash','trvFits'])$(id).addEventListener
 const TKEYS=['nerve_day','energy_day','jump_day','xanax_day','travel_profit_day'];
 function fillCfg(){
   const t=C.targets||{};for(const k of TKEYS)$('t_'+k).value=t[k]??'';
-  $('c_dated_goals').value=(C.dated_goals||[]).join('\n');for(const k of ['goal_check_ist','bedtime_ist','overnight_trip','forum_digest_ist','island_until','plan_ist'])$('c_'+k).value=C[k]||'';
+  $('c_dated_goals').value=(C.dated_goals||[]).join('\n');for(const k of ['goal_check_ist','bedtime_ist','overnight_trip','forum_digest_ist','island_until','xanax_stack','plan_ist'])$('c_'+k).value=C[k]||'';
   $('c_forum_ids').value=(C.forum_ids||[]).join(', ');$('c_forum_topics').value=(C.forum_topics||[]).join('\n');
   for(const k of ['cash_max','fee_pct','min_qty','market_every_min'])$('c_'+k).value=C[k];$('c_sell_list').value=(C.sell_list||[]).join('\n');
   $('c_using_xanax').checked=!!C.using_xanax;$('c_watchlist').value=(C.watchlist||[]).join('\n');
@@ -522,7 +524,7 @@ $('saveCfgBtn').addEventListener('click',async()=>{
   body.dated_goals=$('c_dated_goals').value.split('\n').map(s=>s.trim()).filter(Boolean);
   body.forum_ids=$('c_forum_ids').value.split(',').map(s=>s.trim()).filter(Boolean);
   body.forum_topics=$('c_forum_topics').value.split('\n').map(s=>s.trim()).filter(Boolean);
-  for(const k of ['goal_check_ist','bedtime_ist','overnight_trip','forum_digest_ist','island_until','plan_ist'])body[k]=$('c_'+k).value.trim();
+  for(const k of ['goal_check_ist','bedtime_ist','overnight_trip','forum_digest_ist','island_until','xanax_stack','plan_ist'])body[k]=$('c_'+k).value.trim();
   $('cfgMsg').textContent='Saving…';
   try{C={...C,...(await api('/api/config',{method:'POST',body})).config};fillCfg();$('cfgMsg').textContent='Saved on the server.';await refreshGoals();render()}
   catch(e){$('cfgMsg').textContent=e.message}
