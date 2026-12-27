@@ -1301,6 +1301,56 @@ def plan_reminders(state, cfg, u, oc, woke):
     return sent
 
 
+def forum_page(cfg):
+    """The Forum tab: what's busy now, with the saved text of each thread, plus announcements and guides already read."""
+    fs = gcs_get("forum.json", {})
+    trending = bq_query(f"SELECT * FROM {T}.forum_trending`")
+    top, topical = forum.choose(trending, cfg["forum_topics"], 8)
+    ids = [r["thread_id"] for r in top + topical]
+    posts = {}
+    if ids:
+        for p in bq_query(f"""SELECT thread_id, post_id, author_id, is_topic, likes, dislikes, content FROM {T}.forum_posts`
+                              WHERE thread_id IN UNNEST(@ids)
+                              QUALIFY ROW_NUMBER() OVER (PARTITION BY thread_id, post_id ORDER BY ts DESC) = 1""",
+                          [bigquery.ArrayQueryParameter("ids", "INT64", ids)]):
+            posts.setdefault(p["thread_id"], []).append(p)
+    guides = bq_query(f"""SELECT g.forum_id, g.thread_id, g.title, g.author, g.rating, LEFT(p.content, 1000) content
+                          FROM {T}.forum_guides` g JOIN {T}.forum_posts` p USING (thread_id) WHERE p.is_topic
+                          QUALIFY ROW_NUMBER() OVER (PARTITION BY g.thread_id ORDER BY p.ts DESC) = 1
+                          ORDER BY p.ts DESC, g.rating DESC LIMIT 12""")
+    count = bq_query(f"SELECT COUNT(*) known, COUNTIF(text_read) n_read FROM {T}.forum_guides`")[0]
+    news = bq_query(f"""SELECT forum_id, thread_id, title, created_at FROM {T}.forum_threads` WHERE forum_id = {ANNOUNCEMENTS}
+                        QUALIFY ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY ts DESC) = 1
+                        ORDER BY created_at DESC LIMIT 3""")
+    names = fs.get("names") or {}
+
+    def item(r):
+        opening, best = forum.opening_and_best(posts.get(r["thread_id"]) or [])
+        return {"title": r["title"], "url": forum.link(r["forum_id"], r["thread_id"]),
+                "forum": names.get(str(r["forum_id"]), f"Forum {r['forum_id']}"), "posts": r["posts"],
+                "growth": round(r["growth"]), "estimated": bool(r.get("estimated")),
+                "text": forum.short(opening["content"], 400) if opening else None,
+                "reply": forum.short(best["content"], 250) if best else None, "reply_likes": best["likes"] if best else None}
+    return {"top": [item(r) for r in top], "topical": [item(r) for r in topical],
+            "announcements": [{"title": r["title"], "url": forum.link(r["forum_id"], r["thread_id"]),
+                               "at": r["created_at"].timestamp() if r["created_at"] else None} for r in news],
+            "guides": [{"title": g["title"], "url": forum.link(g["forum_id"], g["thread_id"]), "author": g["author"],
+                        "rating": g["rating"], "text": forum.short(g["content"], 300)} for g in guides],
+            "guides_read": count["n_read"], "guides_known": count["known"],
+            "scanned_at": fs.get("last_scan"), "digest_ist": cfg["forum_digest_ist"]}
+
+
+@app.route("/api/forum", methods=["GET", "OPTIONS"])
+def api_forum():
+    g = guard()
+    if g:
+        return g
+    try:
+        return jsonify(forum=cached("forum_page", 900, lambda: forum_page(get_cfg())))
+    except Exception as e:
+        return fail(e)
+
+
 @app.route("/api/config", methods=["GET", "POST", "OPTIONS"])
 def api_config():
     g = guard()

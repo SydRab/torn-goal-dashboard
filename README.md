@@ -39,6 +39,7 @@ Targets live in `config.json` (Settings → Goals and reminders): daily nerve, e
 - **Hourly:** thread lists of the followed forums go to `forum_threads`. A new thread in Announcements is sent to Telegram.
 - **Daily (default 09:00 IST, first one right after a deploy):** the 6 threads with the most new replies, each with the start of the opening post and the most-liked reply it read (first and last page), then other active threads that match your topics, then new guides. It quotes posts; it doesn't reword them.
 - **Guide reader:** lists all of Tutorials & Guides one page an hour, then saves the text of up to 5 guides an hour to `forum_posts`, your topics first and then by rating. `forum_guides` shows what has been read.
+- **Dashboard:** the Forum tab (`/api/forum`, cached 15 minutes) shows the busiest threads, the latest announcements and the guides read so far.
 
 Change the time, forums and topics in Settings → Forum summary. If Torn's reply can't be read, Telegram gets one message a day with the reason.
 
