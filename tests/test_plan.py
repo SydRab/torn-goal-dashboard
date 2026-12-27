@@ -179,3 +179,101 @@ def test_crime_goals_keep_edits_made_after_the_first_version(game):
     c = game["files"]["config.json"]
     assert c["targets"] == {"energy": 300} and c["dated_goals"] == ["total stats 4000 by 2027-01-05", *main.CRIME_GOALS]
     assert state["settings_v"] == main.SETTINGS_V
+
+
+def test_stack_plan_takes_xanax_between_flights_and_keeps_the_jump_free():
+    steps = plan.build_plan(T0, live(stack=0, booster_at=T0 + 10 * H), FIN, CAMEL, 24)
+    kinds = [s["kind"] for s in steps]
+    assert "jump" not in kinds and "gym" not in kinds
+    first, second = [s for s in steps if s["kind"] == "xanax"][:2]
+    assert first["at"] == T0 and "Train the energy you have" in first["text"] and "1 of 4" in first["text"]
+    assert second["at"] >= T0 + 7 * H and "2 of 4" in second["text"]
+
+    ready = T0 + 5 * H
+    steps = plan.build_plan(T0, live(stack=4, energy=1000, drug_at=ready), FIN, CAMEL, 24)
+    jump = next(s for s in steps if s["kind"] == "jump")
+    assert "1,000 energy" in jump["text"] and ready <= jump["at"] <= ready + H
+    before = [s for s in steps if s["kind"] == "fly" and s["at"] < jump["at"]]
+    assert all("UAE" not in s["text"] for s in before)  # a 6-hour trip would miss it
+
+
+def test_xanax_due_in_the_air_is_carried():
+    steps = plan.build_plan(T0, live(stack=1, energy=250, drug_at=T0 + 3 * H), None, CAMEL, 24)
+    fly = next(s for s in steps if s["kind"] == "fly")
+    due = next(s for s in steps if s["kind"] == "xanax")
+    assert "1 Xanax in your travel inventory" in fly["text"] and due["at"] == T0 + 3 * H and "travel inventory" in due["text"]
+
+
+def stack_day(offset=0):
+    return (datetime.datetime.now(main.IST) + datetime.timedelta(days=offset)).date().isoformat()
+
+
+def run(g, st, u):
+    n = len(g["sent"])
+    main._cache.clear()
+    main.track_stack(st, g["cfg"], u)
+    main.plan_reminders(st, g["cfg"], u, None, False)
+    return g["sent"][n:]
+
+
+def test_stack_from_first_xanax_to_the_final_jump(game):
+    game["cfg"]["xanax_stack"] = stack_day()
+    st = {"plan": {"day": stack_day()}, "woke_at": time.time()}
+    assert "Xanax stack starts now" in run(game, st, user(energy=100))[0]
+    assert run(game, st, user(energy=5)) == []  # trained first, not taken yet
+    assert run(game, st, user(energy=255, drug=25000)) == [] and st["stack"]["taken"] == 1
+    away = run(game, st, user(energy=255, dest="UAE", left=3000))
+    assert any("Xanax 2 of 4 is due" in m and "travel inventory" in m for m in away)
+    assert any("Take Xanax 2 of 4 now" in m for m in run(game, st, user(energy=255)))  # not taken on the flight
+    assert run(game, st, user(energy=505, drug=25000)) == []
+    assert "Take Xanax 3 of 4" in run(game, st, user(energy=505))[0]
+    assert "Take Xanax 4 of 4" in run(game, st, user(energy=755))[0]
+    assert "All 4 Xanax are in" in run(game, st, user(energy=1000, drug=25000, booster=9000))[0]
+    assert "Stack jump window" in run(game, st, user(energy=1000))[0]
+    assert run(game, st, user(energy=1000)) == []
+    assert "finished" in main.track_stack(st, game["cfg"], user(energy=0, drug=9000, booster=80000))
+    assert main.stack_taken(st) is None and main.track_stack(st, game["cfg"], user()) is None
+
+
+def test_stack_waits_for_the_day_and_for_waking(game, monkeypatch):
+    game["cfg"]["xanax_stack"] = stack_day(1)
+    st = {"plan": {"day": stack_day()}, "woke_at": time.time()}
+    assert "Candy jump window" in run(game, st, user(energy=100))[0]  # the small jump before it is untouched
+    midnight = datetime.datetime.strptime(stack_day(1), "%Y-%m-%d").replace(tzinfo=main.IST).timestamp()
+    for hours, woke, on in ((3, 0, False), (9, 9, True), (13, 0, True)):
+        monkeypatch.setattr(main.time, "time", lambda h=hours: midnight + h * H)
+        s = {"woke_at": midnight + woke * H if woke else midnight - 5 * H}
+        main.track_stack(s, game["cfg"], user(energy=100))
+        assert (main.stack_taken(s) is not None) is on
+
+
+def test_overdose_ends_the_stack(game):
+    game["cfg"]["xanax_stack"] = stack_day()
+    st = {"stack": {"key": stack_day(), "on": True, "done": False, "taken": 2}}
+    assert "overdose" in main.track_stack(st, game["cfg"], {**user(energy=0), "status": {"state": "Hospital"}})
+    assert main.stack_taken(st) is None
+
+
+def test_stack_date_is_saved_without_touching_goal_edits(game):
+    game["files"]["config.json"] = {"dated_goals": ["graffiti skill 40 by 2027-01-09"], "cash_max": 5}
+    main.update_saved_settings({"settings_v": 2})
+    assert game["files"]["config.json"] == {"dated_goals": ["graffiti skill 40 by 2027-01-09"], "cash_max": 5, "xanax_stack": "2026-12-28"}
+
+
+@pytest.mark.parametrize("date,energy_message", [(None, True), ("2026-02-31", True), ("today", False)])
+def test_whole_job_pauses_training_alerts_only_while_stacking(game, monkeypatch, date, energy_message):
+    game["cfg"].update(xanax_stack=stack_day() if date == "today" else date or "", using_xanax=True)
+    game["files"]["state.json"] = {"settings_v": main.SETTINGS_V, "flags": {"energy": False, "drug": False}, "woke_at": time.time(),
+                                   "plan": {"day": stack_day(), "prep": True}}
+    monkeypatch.setattr(main, "TASK_TOKEN", "t")
+    monkeypatch.setattr(main, "get_cfg", lambda: game["cfg"])
+    monkeypatch.setattr(main, "fetch_user", lambda: user(energy=350, drug=0, booster=5000))
+    monkeypatch.setattr(main, "fetch_oc", lambda u: None)
+    monkeypatch.setattr(main, "bq_load", lambda *a: None)
+    for name in ("scan_market", "record_abroad_stock", "sync_personalstats", "sync_log", "sync_item_values", "daily_report", "sync_forum"):
+        monkeypatch.setattr(main, name, lambda *a, **k: [])
+    monkeypatch.setattr(main, "market_alerts", lambda *a: 0)
+    res = main.app.test_client().post("/tasks/track", headers={"X-Task-Token": "t"})
+    assert res.status_code == 200 and res.get_json()["errors"] == []
+    assert any("Energy is full" in m for m in game["sent"]) is energy_message
+    assert any("Take Xanax 2 of 4" in m for m in game["sent"]) is not energy_message
