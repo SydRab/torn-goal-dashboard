@@ -153,6 +153,25 @@ def get_cfg():
     return cfg
 
 
+SELL_SEED_V = 1
+SELL_SEED = ["Tribulus Omanense", "Camel Plushie", "Shark Fin", "Binder"]  # what the log shows you selling most, plus Binder
+
+
+def seed_sell_list(state, cfg):
+    """Once: adds SELL_SEED to the saved sell list. Runs one time only, so removing an item in Settings sticks."""
+    if state.get("sell_seed_v") == SELL_SEED_V:
+        return
+    saved = gcs_get("config.json", {})
+    if not saved:  # a failed read looks the same as no settings, and writing now could wipe them: try next run
+        return
+    old = saved.get("sell_list") or []
+    new = [x for x in SELL_SEED if x.lower() not in {str(o).lower() for o in old}]
+    if new:
+        saved["sell_list"] = cfg["sell_list"] = [*old, *new]
+        gcs_put("config.json", saved)
+    state["sell_seed_v"] = SELL_SEED_V
+
+
 def telegram(text):
     print("ALERT:", text)
     if not (TG_TOKEN and TG_CHAT):
@@ -1146,6 +1165,10 @@ def task_track():
     cfg = get_cfg()
     state = gcs_get("state.json", {})
     before = json.dumps(state, sort_keys=True)
+    try:
+        seed_sell_list(state, cfg)
+    except Exception as e:
+        print("sell list:", e)
     try:
         u = fetch_user()
     except Exception as e:

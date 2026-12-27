@@ -41,3 +41,5 @@ Targets live in `config.json` (Settings → Goals and reminders): daily nerve, e
 - **Guide reader:** lists all of Tutorials & Guides one page an hour, then saves the text of up to 5 guides an hour to `forum_posts`, your topics first and then by rating. `forum_guides` shows what has been read.
 
 Change the time, forums and topics in Settings → Forum summary. If Torn's reply can't be read, Telegram gets one message a day with the reason.
+
+On the first run after the 27 Dec 2026 deploy, `seed_sell_list` adds Tribulus Omanense, Camel Plushie, Shark Fin and Binder to the sell list once. Change the list in Settings as usual.
