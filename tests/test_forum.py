@@ -146,3 +146,19 @@ def test_forum_page_shows_saved_text_and_guide_progress(monkeypatch):
     assert (first["text"], first["reply_likes"], first["forum"]) == ("Opening text", 9, "General Discussion")
     assert second["text"] is None  # not saved yet, so only the title shows
     assert page["guides_read"] == 1 and page["guides"][0]["url"].endswith("f=61&t=9") and page["announcements"][0]["at"] is None
+
+
+def test_opportunities_lead_the_digest_and_survive_a_missing_table(monkeypatch):
+    end = datetime.datetime(2026, 12, 31, 16, tzinfo=datetime.timezone.utc)
+    rows = [{"title": "Play Christmas Town", "action": "Play 5 games.", "why": "Ends soon", "value": "$400k", "caution": None,
+             "source": "Guide", "forum_id": 61, "thread_id": 9, "url": None, "expires_at": end}]
+    monkeypatch.setattr(main, "bq_query", lambda sql, params=(): rows)
+    opps = main.forum_opportunities()
+    assert opps[0]["url"].endswith("f=61&t=9") and opps[0]["ends"] == end.timestamp()
+    text = forum.digest_text([trend(5, 40)], [], [], {}, {}, opps)
+    assert text.index("Play 5 games.") < text.index("BUSIEST THREADS")
+
+    def missing(sql, params=()):
+        raise RuntimeError("Not found: Table")
+    monkeypatch.setattr(main, "bq_query", missing)
+    assert main.forum_opportunities() == []

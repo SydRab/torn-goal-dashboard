@@ -100,6 +100,7 @@ svg{display:block;width:100%}
 </section>
 
 <section id="forum">
+  <div class="card" style="margin-bottom:12px"><h2>Opportunities for you</h2><p class="mut">Picked from forum posts and guides, then checked against your log and market prices.</p><div id="forumOpps" class="mut">Loading…</div></div>
   <div class="card"><h2>Forum summary</h2><p class="mut" id="forumInfo">Busiest Torn threads now.</p><div id="forumTop" class="mut">Loading…</div></div>
   <div class="card" style="margin-top:12px"><h2>Guides read</h2><p class="mut" id="guideInfo"></p><div id="forumGuides"></div></div>
 </section>
@@ -360,11 +361,15 @@ function renderMerits(){
 }
 $('meritFilter').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;meritGroup=b.dataset.g;renderMerits()});
 function renderForum(){
+  if(!FORUM)$('forumOpps').textContent=forumErr?'No forum data: '+forumErr:'Loads with the next refresh after the server update.';
   if(!FORUM){$('forumTop').textContent=forumErr?'No forum data: '+forumErr:'The summary loads with the next refresh after the server update.';return}
   const F=FORUM,a=x=>`<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title)}</a>`;
   const item=x=>`<div style="padding:10px 0;border-bottom:1px solid #262c31"><b>${a(x)}</b><div class="mut">${esc(x.forum)} · ${x.estimated?'about ':'+'}${fmtN(x.growth)} replies a day · ${fmtN(x.posts)} in total</div>${x.text?`<div style="margin-top:4px">${esc(x.text)}</div>`:''}${x.reply?`<div class="mut" style="margin-top:4px">Top reply (${fmtN(x.reply_likes)} likes): ${esc(x.reply)}</div>`:''}</div>`;
   const list=(h,rows)=>rows.length?`<h3 style="margin-top:14px">${h}</h3>${rows.map(item).join('')}`:'';
   $('forumInfo').textContent=`Busiest Torn threads now${F.scanned_at?', checked at '+new Date(F.scanned_at*1000).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'numeric',minute:'2-digit'})+' IST':''}. Post text is added with the daily Telegram summary at ${F.digest_ist} IST, so newer threads may show only a title.`;
+  const ist=t=>new Date(t*1000).toLocaleString('en-IN',{timeZone:'Asia/Kolkata',day:'numeric',month:'short',hour:'numeric',minute:'2-digit'})+' IST';
+  $('forumOpps').className='';
+  $('forumOpps').innerHTML=(F.opportunities||[]).map(x=>`<div style="padding:10px 0;border-bottom:1px solid #262c31"><b>${esc(x.title)}</b>${x.value||x.ends?`<div class="mut">${[x.value&&esc(x.value),x.ends&&'until '+ist(x.ends)].filter(Boolean).join(' · ')}</div>`:''}<div style="margin-top:4px">${esc(x.action)}</div><div class="mut" style="margin-top:4px">Why: ${esc(x.why)}</div>${x.caution?`<div class="mut" style="margin-top:4px">Watch out: ${esc(x.caution)}</div>`:''}${x.url?`<div style="margin-top:4px"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.source||'Source')}</a></div>`:''}</div>`).join('')||'<p class="mut">Nothing worth acting on right now.</p>';
   $('forumTop').className='';
   $('forumTop').innerHTML=(F.announcements.length?`<h3>Latest announcements</h3>${F.announcements.map(x=>`<div class="row"><span>${a(x)}</span><span class="mut">${x.at?new Date(x.at*1000).toLocaleDateString('en-IN',{timeZone:'Asia/Kolkata',day:'numeric',month:'short'}):''}</span></div>`).join('')}`:'')+list('Most active',F.top)+list('On your topics',F.topical)||'<p class="mut">No threads saved yet.</p>';
   $('guideInfo').textContent=`${fmtN(F.guides_read)} of ${fmtN(F.guides_known)} known guides read so far. Up to 5 more are read each hour. Newest first.`;

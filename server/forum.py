@@ -116,9 +116,24 @@ def choose(trending, topics, n):
     return ranked[:n], [r for r in ranked[n:] if matches(r["title"], topics)][:5]
 
 
-def digest_text(top, topical, new_guides, posts_by_thread, names):
+def opportunities(rows):
+    out = []
+    for r in rows:
+        exp = r.get("expires_at")
+        out.append({"title": r["title"], "action": r["action"], "why": r["why"], "value": r.get("value"),
+                    "caution": r.get("caution"), "source": r.get("source"), "ends": exp.timestamp() if exp else None,
+                    "url": link(r["forum_id"], r["thread_id"]) if r.get("forum_id") and r.get("thread_id") else r.get("url")})
+    return out
+
+
+def digest_text(top, topical, new_guides, posts_by_thread, names, opps=()):
     """The daily message. It quotes posts instead of rewording them: the server has no language model."""
     out = ["Torn forum summary"]
+    if opps:
+        out += ["", "OPPORTUNITIES FOR YOU"]
+        for o in opps[:5]:
+            out += [f"{o['title']}" + (f" ({o['value']})" if o["value"] else ""), o["action"]] + ([o["url"]] if o["url"] else []) + [""]
+        out.append("BUSIEST THREADS")
     if any(r.get("estimated") for r in top + topical):
         out.append("(First day: reply counts marked ~ are averages over the thread's life.)")
     def growth(r):
