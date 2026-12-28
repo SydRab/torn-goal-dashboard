@@ -790,6 +790,17 @@ def forum_scan(fs, cfg):
     return errors
 
 
+def forum_opportunities():
+    """Claude's picks from the saved posts, written to torn.forum_opportunities by a scheduled read. Empty if the table is missing."""
+    try:
+        return forum.opportunities(bq_query(f"""SELECT * FROM {T}.forum_opportunities`
+                                               QUALIFY ts = MAX(ts) OVER () AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP())
+                                               ORDER BY rank"""))
+    except Exception as e:
+        print("forum opportunities:", e)
+        return []
+
+
 def guide_step(fs, cfg, deadline):
     """Reads the guides forum a little each hour: first every thread title, then the text of the best guides."""
     if not fs.get("guides_listed") and time.time() < deadline:
@@ -804,10 +815,19 @@ def guide_step(fs, cfg, deadline):
         else:
             fs["guide_to"] = oldest
     tried = fs.setdefault("guide_tried", [])
-    todo = bq_query(f"""SELECT forum_id, thread_id, title, author_id, rating, views FROM {T}.forum_guides`
+    todo = bq_query(f"""SELECT forum_id, thread_id, title, author_id, rating, views, created_at FROM {T}.forum_guides`
                         WHERE NOT text_read ORDER BY rating DESC, views DESC LIMIT 300""")
+    # new guides and announcements hold the short-lived opportunities, so they are read before the old guides
+    fresh = bq_query(f"""SELECT forum_id, thread_id, title, author_id, rating, views, created_at FROM {T}.forum_threads`
+                         WHERE forum_id IN ({GUIDES}, {ANNOUNCEMENTS})
+                           AND created_at > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL IF(forum_id = {ANNOUNCEMENTS}, 70, 14) DAY)
+                           AND thread_id NOT IN (SELECT thread_id FROM {T}.forum_posts` WHERE thread_id IS NOT NULL)
+                         QUALIFY ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY ts DESC) = 1
+                         ORDER BY created_at DESC LIMIT 60""")
+    first = {g["thread_id"] for g in fresh}
+    todo = fresh + [g for g in todo if g["thread_id"] not in first]
     todo = [g for g in todo if g["thread_id"] not in tried]
-    todo.sort(key=lambda g: not forum.matches(g["title"], cfg["forum_topics"]))  # your topics first, best rated within
+    todo.sort(key=lambda g: (g["thread_id"] not in first, not forum.matches(g["title"], cfg["forum_topics"])))  # then your topics, best rated within
     posts, done, fails = [], [], fs.setdefault("guide_fails", {})
     for g in todo[:5]:
         if time.time() > deadline:
@@ -846,7 +866,7 @@ def forum_digest(fs, cfg, deadline):
         except Exception as e:
             print("thread", r["thread_id"], e)
         time.sleep(0.6)
-    for part in forum.split_message(forum.digest_text(top, topical, guides, posts, fs.get("names") or {})):
+    for part in forum.split_message(forum.digest_text(top, topical, guides, posts, fs.get("names") or {}, forum_opportunities())):
         telegram(part)
     fs["digest_day"] = datetime.datetime.now(IST).date().isoformat()
     try:
@@ -1435,7 +1455,7 @@ def forum_page(cfg):
                 "growth": round(r["growth"]), "estimated": bool(r.get("estimated")),
                 "text": forum.short(opening["content"], 400) if opening else None,
                 "reply": forum.short(best["content"], 250) if best else None, "reply_likes": best["likes"] if best else None}
-    return {"top": [item(r) for r in top], "topical": [item(r) for r in topical],
+    return {"opportunities": forum_opportunities(), "top": [item(r) for r in top], "topical": [item(r) for r in topical],
             "announcements": [{"title": r["title"], "url": forum.link(r["forum_id"], r["thread_id"]),
                                "at": r["created_at"].timestamp() if r["created_at"] else None} for r in news],
             "guides": [{"title": g["title"], "url": forum.link(g["forum_id"], g["thread_id"]), "author": g["author"],

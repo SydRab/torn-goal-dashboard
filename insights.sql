@@ -320,3 +320,8 @@ SELECT t.* EXCEPT (ts), t.ts last_seen, p.thread_id IS NOT NULL text_read
 FROM (SELECT * FROM `torn-tracker-518400.torn.forum_threads` WHERE forum_id = 61
       QUALIFY ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY ts DESC) = 1) t
 LEFT JOIN (SELECT DISTINCT thread_id FROM `torn-tracker-518400.torn.forum_posts`) p USING (thread_id);
+
+-- Opportunities picked from the saved forum posts. Each read adds one batch with a single ts; the dashboard shows the newest batch.
+CREATE TABLE IF NOT EXISTS `torn-tracker-518400.torn.forum_opportunities` (
+  ts TIMESTAMP, rank INT64, title STRING, action STRING, why STRING, value STRING, caution STRING,
+  source STRING, forum_id INT64, thread_id INT64, url STRING, expires_at TIMESTAMP);
