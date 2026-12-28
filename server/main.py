@@ -452,7 +452,7 @@ def timed_reminders(state, cfg, u, oc):
     dest = str(cfg.get("overnight_trip", "UAE"))
     one_way = overnight_one_way_min(dest, cfg)
     leave = leave_by_ist(cfg.get("bedtime_ist", "23:30"), one_way + 15)  # 15 min to buy and turn around
-    if leave and at_ist(leave, 60) and r.get("overnight") != day:
+    if leave and at_ist(leave, 60) and r.get("overnight") != day and not oc_hold(oc_due(oc, state), now, 2 * one_way + 30):
         big_jump = stack_taken(state) == plan.STACK and max((u.get("cooldowns") or {}).get(k) or 0 for k in ("drug", "booster")) < 7 * 3600
         if not flying and not big_jump:  # the stack jump needs you in Torn
             telegram(f"Overnight run: leave for {dest} by {leave} IST. You land about 15 minutes before your "
@@ -1201,7 +1201,9 @@ def stack_reminders(r, live, u, now):
             if not taken:
                 text = (f"Xanax stack starts now. Train the energy you have first, then take {n}. You need {plan.STACK} Xanax, "
                         f"{plan.JUMP_CANDIES} candies and 1 Ecstasy in all.")
-            text += (f" The next step is due between {plan.clock(now + 6 * 3600)} and {plan.clock(now + 8 * 3600)}, so a UAE round trip fits. "
+            hold = oc_hold(live["oc_at"], now)
+            text += (f" The next step is due between {plan.clock(now + 6 * 3600)} and {plan.clock(now + 8 * 3600)}"
+                     + (f". {hold} " if hold else ", so a UAE round trip fits. ")
                      + ("Put a Xanax in your travel inventory before you fly, in case you're still away then. " if taken + 1 < plan.STACK else "")
                      + "No training or attacks until the final jump.")
         else:
@@ -1223,7 +1225,8 @@ def stack_reminders(r, live, u, now):
             return 1
     elif not r.get("big_prep"):
         telegram(f"All {plan.STACK} Xanax are in. The stack jump opens about {plan.day_clock(ready_at, now)}. Be in Torn by then with "
-                 f"{plan.JUMP_CANDIES} candies and 1 Ecstasy, and only take a flight that's back before it. No training or attacks. {candy_line()}".strip())
+                 f"{plan.JUMP_CANDIES} candies and 1 Ecstasy, and only take a flight that's back before it. No training or attacks. "
+                 + " ".join(x for x in (oc_hold(live["oc_at"], now), candy_line()) if x))
         r["big_prep"] = True
         return 1
     return 0
@@ -1251,6 +1254,27 @@ def where_now(u):
     return ("out" if left > 0 else "abroad"), country_code(dest), left
 
 
+OC_LATE_S = 6 * 3600  # a crime can wait past its ready time for a member who's away
+
+
+def oc_due(oc, state):
+    """When your organized crime is expected to start, or None. Uses the last known one if Torn didn't answer this time."""
+    oc = oc if oc is not None else state.get("oc_last") or {}
+    ra, now = oc.get("ready_at"), time.time()
+    if not oc.get("in_oc") or not ra or now - ra > OC_LATE_S:
+        return None
+    return max(ra, now)
+
+
+def oc_hold(due, now, trip_min=390):
+    """The warning to send instead of a flight suggestion, or "" if a trip that long (default: UAE and back) is home before the crime."""
+    if not plan.crime_blocks(due, now, now + trip_min * 60):
+        return ""
+    if due <= now + 60:
+        return "Don't fly yet: your organized crime is ready but hasn't started. Stay in Torn until it does."
+    return f"Don't fly to the UAE yet: your organized crime starts at about {plan.day_clock(due, now)}. Stay in Torn until it has started."
+
+
 def live_state(u, state, cfg, oc):
     now, (place, code, left) = time.time(), where_now(u)
     home_at = now + left
@@ -1263,10 +1287,9 @@ def live_state(u, state, cfg, oc):
     b, cd = (u.get("bars") or {}).get("energy") or {}, u.get("cooldowns") or {}
     woke = state.get("woke_at")
     awake_until = woke + AWAKE_S if woke else 0
-    ra = (oc or {}).get("ready_at") if (oc or {}).get("in_oc") else None
     return {"place": place, "code": code, "home_at": home_at, "energy": b.get("current") or 0, "energy_max": b.get("maximum") or 100,
             "energy_full_at": now + (b.get("fulltime") or 0), "booster_at": now + (cd.get("booster") or 0),
-            "drug_at": now + (cd.get("drug") or 0), "oc_at": ra if ra and ra > now else None,
+            "drug_at": now + (cd.get("drug") or 0), "oc_at": oc_due(oc, state),
             # past the usual 14 hours, or no wake-up seen yet: plan the next 8 hours
             "stack": stack_taken(state),
             "awake_until": awake_until if awake_until > now + 3600 else now + 8 * 3600}
@@ -1292,6 +1315,8 @@ def day_plan(u, state, cfg, oc):
     rows, meta = runs_with_stock(cfg)
     awake, sleep = plan.pick_runs(rows)
     live = live_state(u, state, cfg, oc)
+    if live["oc_at"]:  # ready but not started: nobody knows when it will, so keep the next half hour free
+        live["oc_at"] = max(live["oc_at"], now + 1800)
     g = goals_payload(cfg)
     t, today = g["targets"], (g["days"][-1] if g["days"] else {})
     progress = []
@@ -1403,12 +1428,22 @@ def plan_reminders(state, cfg, u, oc, woke):
     elif place in ("back", "home"):
         r.pop("trip", None)
 
+    known = oc if oc is not None else state.get("oc_last") or {}
+    if live["oc_at"] and oc_hold(live["oc_at"], now):
+        r["oc_held"] = known.get("oc_id")
+    elif r.get("oc_held") and oc is not None and (not oc.get("in_oc") or oc.get("oc_id") != r["oc_held"]):
+        if place == "home":  # the all-clear for the flight you were told to hold
+            fly = next((s for s in day_plan(u, state, cfg, oc)["steps"] if s["kind"] in ("fly", "jump", "oc", "wait")), None)
+            telegram("Your organized crime is done, so you can fly again." + (f" Next run: {fly['text']}" if fly and fly["kind"] == "fly" else ""))
+            r["fly_nag"], sent = True, sent + 1
+        r["oc_held"] = None
+
     if place == "home":
         r.setdefault("home_since", now)
         la = to_int((u.get("last_action") or {}).get("timestamp")) or 0
         if (now - r["home_since"] >= 45 * 60 and not r.get("fly_nag") and now - la < 900 and free
                 and not (live["oc_at"] and live["oc_at"] - now < 4 * 3600)):
-            fly = next((s for s in day_plan(u, state, cfg, oc)["steps"] if s["kind"] in ("fly", "jump")), None)
+            fly = next((s for s in day_plan(u, state, cfg, oc)["steps"] if s["kind"] in ("fly", "jump", "oc", "wait")), None)
             if fly and fly["kind"] == "fly":
                 telegram(f"You've been home 45 minutes. Next run: {fly['text']}")
                 sent += 1
@@ -1643,7 +1678,11 @@ def task_track():
                     extra = f" ({u.get('travel', {}).get('destination', '')})"
                 elif k == "cash":
                     extra = f" {money(u.get('money_onhand', 0))} on hand."
-                telegram((MESSAGES["landed_stack"] if stacking and k == "landed" else MESSAGES[k]) + extra)
+                text = MESSAGES["landed_stack"] if stacking and k == "landed" else MESSAGES[k]
+                hold = oc_hold(oc_due(oc, state), now) if k == "landed" else ""
+                if hold:
+                    text = f"{text.replace(' Fly again within 20 minutes.', '')} {hold}"
+                telegram(text + extra)
                 sent += 1
     state["flags"] = f
 

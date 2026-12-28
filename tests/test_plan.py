@@ -277,3 +277,76 @@ def test_whole_job_pauses_training_alerts_only_while_stacking(game, monkeypatch,
     assert res.status_code == 200 and res.get_json()["errors"] == []
     assert any("Energy is full" in m for m in game["sent"]) is energy_message
     assert any("Take Xanax 2 of 4" in m for m in game["sent"]) is not energy_message
+
+
+def crime(hours, oc_id=7):
+    return {"in_oc": True, "oc_id": oc_id, "ready_at": int(time.time() + hours * H)}
+
+
+def test_plan_says_stay_until_the_crime():
+    steps = plan.build_plan(T0, live(oc_at=T0 + 2 * H, booster_at=T0 + 20 * H), None, CAMEL, 24)
+    stay = next(s for s in steps if s["kind"] == "wait")
+    assert "Don't fly" in stay["text"] and "12:05 PM" in stay["text"]
+    assert all(s["at"] >= T0 + 2 * H + 600 for s in steps if s["kind"] == "fly")
+    steps = plan.build_plan(T0, live(oc_at=T0 + 600, booster_at=T0 + 20 * H), None, CAMEL, 24)  # due while you're still at home
+    assert any(s["kind"] == "fly" for s in steps)
+    steps = plan.build_plan(T0, live(oc_at=T0 + 5 * H, awake_until=T0 + 4 * H, booster_at=T0 + 20 * H), None, CAMEL, 24)
+    assert "before bed" in steps[-1]["text"] and not any(s["kind"] == "fly" for s in steps)
+
+
+@pytest.mark.parametrize("oc,flies,words", [(None, True, "round trip fits"), (crime(2), False, "Don't fly to the UAE yet"), (crime(-1), False, "ready but hasn't started"),
+                                             (crime(9), True, "round trip fits"), ({"in_oc": False}, True, "round trip fits")])
+def test_xanax_message_suggests_a_flight_only_if_home_before_the_crime(game, oc, flies, words):
+    st = {"plan": {}}
+    lv = main.live_state(user(energy=250), {"stack": {"on": True, "taken": 1}}, game["cfg"], oc)
+    main.stack_reminders(st["plan"], {**lv, "stack": 1}, user(energy=250), time.time())
+    assert words in game["sent"][0] and ("round trip" in game["sent"][0]) is flies
+
+
+def test_last_known_crime_counts_when_torn_does_not_answer(game):
+    state = {"oc_last": crime(2)}
+    assert main.live_state(user(), state, game["cfg"], None)["oc_at"] == state["oc_last"]["ready_at"]
+
+
+def test_idle_nag_waits_for_the_crime_then_gives_the_all_clear_once(game):
+    st = {"plan": {"day": stack_day(), "home_since": time.time() - 50 * 60, "prep": True}}
+
+    def tick(oc):
+        n = len(game["sent"])
+        if oc is not None:  # the 5-minute job keeps the last good reading
+            st["oc_last"] = oc
+        main.plan_reminders(st, game["cfg"], user(drug=9000), oc, False)
+        return game["sent"][n:]
+    assert tick(crime(2)) == [] and tick(crime(-.1)) == []
+    late = main.day_plan(user(drug=9000), {}, game["cfg"], crime(-.1))["steps"]
+    assert "Don't fly" in next(s for s in late if s["kind"] in ("wait", "fly"))["text"]
+    assert tick(None) == []  # a failed read is not an all-clear
+    clear = tick({"in_oc": False})
+    assert len(clear) == 1 and "you can fly again" in clear[0] and "Fly to" in clear[0]
+    assert tick({"in_oc": False}) == []
+
+
+def test_overnight_message_waits_for_the_crime(game, monkeypatch):
+    monkeypatch.setattr(main, "at_ist", lambda hhmm, w: w == 60)
+    monkeypatch.setattr(main, "overnight_one_way_min", lambda d, c: 180)
+    st = {}
+    main.timed_reminders(st, game["cfg"], user(), crime(.5))
+    assert game["sent"] == []
+    main.timed_reminders(st, game["cfg"], user(), {"in_oc": False})
+    assert "Overnight run" in game["sent"][0]
+
+
+def test_landing_message_does_not_say_fly_again_before_the_crime(game, monkeypatch):
+    game["files"]["state.json"] = {"settings_v": main.SETTINGS_V, "flags": {"flying": True}, "plan": {"day": stack_day(), "prep": True}}
+    monkeypatch.setattr(main, "TASK_TOKEN", "t")
+    monkeypatch.setattr(main, "get_cfg", lambda: game["cfg"])
+    monkeypatch.setattr(main, "fetch_user", lambda: user(energy=50, drug=5000, booster=5000))
+    monkeypatch.setattr(main, "fetch_oc", lambda u: crime(2))
+    monkeypatch.setattr(main, "bq_load", lambda *a: None)
+    for name in ("scan_market", "record_abroad_stock", "sync_personalstats", "sync_log", "sync_item_values", "daily_report", "sync_forum"):
+        monkeypatch.setattr(main, name, lambda *a, **k: [])
+    monkeypatch.setattr(main, "market_alerts", lambda *a: 0)
+    monkeypatch.setattr(main, "timed_reminders", lambda *a: 0)
+    res = main.app.test_client().post("/tasks/track", headers={"X-Task-Token": "t"})
+    landed = next(m for m in game["sent"] if "You're home" in m)
+    assert res.get_json()["errors"] == [] and "Fly again" not in landed and "Don't fly to the UAE yet" in landed
