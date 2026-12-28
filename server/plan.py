@@ -41,6 +41,11 @@ def pick_runs(rows):
     return awake, sleep
 
 
+def crime_blocks(oc, leave, back):
+    """True if a flight leaving at `leave` could still be away when the organized crime starts (10 minutes of slack each side)."""
+    return bool(oc) and leave < oc + 600 and back > oc - 600
+
+
 def jump_ready_at(now, live):
     """When a full bar and both clear cooldowns line up."""
     return max(now, live["energy_full_at"], live["booster_at"], live["drug_at"])
@@ -100,7 +105,7 @@ def build_plan(now, live, awake, sleep, cap):
             home = leave + (r["mins"] + (r.get("avg_wait") or 0) + BUY_MIN) * 60
             if stack_jump and stack_jump < live["awake_until"] and home > stack_jump + 15 * 60:
                 return False  # the stack jump needs you in Torn
-            return (not oc or oc < leave or home < oc - 600) and leave + (r["one_way"] + 15) * 60 <= live["awake_until"]
+            return not crime_blocks(oc, leave, home) and leave + (r["one_way"] + 15) * 60 <= live["awake_until"]
 
         def span(r):
             return (r["mins"] + (r.get("avg_wait") or 0) + BUY_MIN) * 60
@@ -113,15 +118,18 @@ def build_plan(now, live, awake, sleep, cap):
         elif awake and fits(awake):
             run, last = awake, leave + span(awake) > live["awake_until"]
         if run is None:
-            if oc and leave <= oc <= live["awake_until"]:
-                add(oc, "oc", "Be in Torn for the organized crime. Too close to fly before it.")
-                t = oc + 600
+            if oc and leave < oc + 600 and oc <= live["awake_until"]:
+                add(leave, "wait", f"Don't fly. Stay in Torn until your organized crime starts at about {clock(oc)}.")
+                add(oc, "oc", "Organized crime. Fly only after it has started.")
+                t = max(t, oc + 600)
                 live = {**live, "oc_at": None}
                 continue
             if stack_jump and stack_jump < live["awake_until"]:
                 add(leave, "wait", f"Stay in Torn. No run gets you back before the stack jump at about {clock(stack_jump)}.")
                 t = stack_jump
                 continue
+            if oc and leave < oc + 600 and oc - leave < 12 * 3600:
+                add(leave, "wait", f"Don't fly before bed. Your organized crime starts at about {day_clock(oc, now)} and you need to be in Torn.")
             break
         there = leave + run["one_way"] * 60
         home = leave + span(run)

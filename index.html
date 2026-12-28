@@ -482,12 +482,14 @@ function renderTravel(){
   const tm2=m=>`${Math.floor(m/60)}h ${String(Math.round(m%60)).padStart(2,'0')}m`;
   const clock=min=>{const d=new Date(Date.now()+min*60000);return d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})};
   const doable=r=>r.trip>0&&r.affordable!==false&&!['sold out','not enough stock','likely gone'].includes(r.risk);
-  const D=TRV.filter(doable);
+  const ocAt=OC&&OC.in_oc&&OC.ready_at&&Date.now()/1000-OC.ready_at<21600?Math.max(OC.ready_at,Date.now()/1000):null;
+  const ocMin=ocAt?(ocAt-Date.now()/1000)/60:null;  // a run must be home 10 minutes before the organized crime
+  const D=TRV.filter(r=>doable(r)&&(ocMin==null||ocMin>hrs*60||r.mins<=ocMin-10));
   // option A: round trips that are back before bed, repeated as often as they fit
   const rt=D.filter(r=>r.mins<=hrs*60).map(r=>({r,kind:'round',runs:Math.floor(hrs*60/r.mins),value:r.trip*Math.floor(hrs*60/r.mins)}));
   // option B: overnight, the outbound lands before bed (15 min to buy), the return flies while you sleep
   const on=(h)=>D.filter(r=>r.mins>h*60&&r.one_way+15<=h*60).map(r=>({r,kind:'overnight',runs:1,value:r.trip,wait:h*60-r.one_way-15}));
-  const opts=[...rt,...on(hrs)].sort((a,b)=>b.value-a.value);
+  const opts=[...rt,...(ocMin==null?on(hrs):on(hrs).filter(o=>o.wait+o.r.mins<=ocMin-10))].sort((a,b)=>b.value-a.value);
   const leaveIn=o=>o.kind==='overnight'?Math.max(0,o.wait):0;
   const feeP=(C.fee_pct??5)/100;
   const breakdown=r=>{const lot=r.cost*cap,gross=r.mv*cap,fee=gross*feeP;return `<table style="margin-top:6px;max-width:520px">
@@ -501,12 +503,14 @@ function renderTravel(){
     <div class="row"><span><b>${label}: fly to ${esc(r.country)}, buy ${cap} × ${esc(r.name)}</b></span><b class="good">+${fmt$(o.value)}</b></div>
     <div class="mut">Carry ${fmt$(r.need_cash)} (items + ticket) · leave ${l<5?'<b>now</b>':'by <b>'+clock(l)+'</b> (short runs fit before then)'} · land ${clock(l+r.one_way)} · ${o.kind==='overnight'?'return flies while you sleep, home about '+clock(l+r.mins):'back '+clock(l+r.mins)}${o.runs>1?` · repeat ${o.runs}× before bed (${fmt$(r.trip)} each)`:''}${r.risk==='tight'?' · <span class="warn">stock is tight, check before leaving</span>':''}</div>${breakdown(r)}</div>`};
   let h=`<p class="mut">Capacity ${cap}${TRVMETA.island_until?` (${TRVMETA.capacity_base||TRVMETA.capacity_seen||10} + 5 from your island, flights 30% shorter until ${esc(TRVMETA.island_until)} IST)`:TRVMETA.capacity_seen?' (from your log)':''} · cash ${fmt$(cash)} · ${hrs}h until bed</p>`;
-  if(!opts.length)h+='<p class="bad">No profitable run fits ${fmt$(cash)} and ${hrs}h. If you have money in the vault or faction, type how much you can take in "Cash you can take".</p>';
+  if(ocAt)h+=`<p class="warn"><b>Organized crime ${ocMin<1?'is ready but hasn\'t started':'at '+new Date(ocAt*1000).toLocaleString('en-IN',{timeZone:'Asia/Kolkata',day:'numeric',month:'short',hour:'numeric',minute:'2-digit'})+' IST'}.</b> Runs that wouldn't get you home before it are left out.</p>`;
+  if(!opts.length&&ocAt)h+='<p>Stay in Torn until it has started, then look here again.</p>';
+  else if(!opts.length)h+='<p class="bad">No profitable run fits ${fmt$(cash)} and ${hrs}h. If you have money in the vault or faction, type how much you can take in "Cash you can take".</p>';
   else{
     h+=card(opts[0],'Do this');
     const alt=opts.find(o=>o.r!==opts[0].r&&o.kind!==opts[0].kind)||opts.find(o=>o.r!==opts[0].r);
     if(alt)h+=card(alt,'Backup');
-    const later=on(hrs+1.5).sort((a,b)=>b.value-a.value)[0];
+    const later=ocAt?null:on(hrs+1.5).sort((a,b)=>b.value-a.value)[0];
     if(later&&later.value-opts[0].value>=150000)h+=`<p class="mut">Tip: staying up 90 minutes longer lets you do ${esc(later.r.name)} from ${esc(later.r.country)} overnight for <b>+${fmt$(later.value-opts[0].value)}</b> more.</p>`;
   }
   $('trvPick').innerHTML=h;
