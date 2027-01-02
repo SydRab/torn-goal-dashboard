@@ -68,6 +68,7 @@ def arg(game, monkeypatch):
 
     monkeypatch.setattr(main, "bq_query", rows)
     monkeypatch.setattr(main, "items", lambda: items)
+    monkeypatch.setattr(main, "points_price", lambda: 33400)
     monkeypatch.setattr(main, "yata_export", lambda: {"stocks": {**base["stocks"], "arg": {"update": time.time(), "stocks": [
         {"id": 1488, "name": "Meteorite Fragment", "quantity": game["frag"], "cost": 368000}]}}})
     main._forecasts.clear()
@@ -100,9 +101,12 @@ def test_leave_messages_once_per_restock(arg):
     after(arg, 30 + lead - 40)
     soon = remind(arg, st, u)
     assert len(soon) == 1 and "Coming up: Meteorite Fragment (Argentina)" in soon[0] and remind(arg, st, u) == []
+    after(arg, 30 + lead - 10)
+    cash = remind(arg, st, {**u, "points": 300})
+    assert len(cash) == 1 and "Sell 250 points" in cash[0] and remind(arg, st, u) == []
     after(arg, 30 + lead + 15)
     go = remind(arg, st, u)
-    assert len(go) == 1 and "Leave now for Argentina: 24 x Meteorite Fragment" in go[0] and "take out $8,332,000 first" in go[0]
+    assert len(go) == 1 and "Leave now for Argentina: 24 x Meteorite Fragment" in go[0] and "you need $8,332,000 more" in go[0]
     assert remind(arg, st, u) == []
 
 
@@ -111,7 +115,9 @@ def test_no_leave_message_when_asleep_away_held_or_not_watched(arg):
     lead = next(r for r in main.travel_runs(arg["cfg"])[0] if r["code"] == "arg")["leave_in"]
     after(arg, 30 + lead + 15)
     said = lambda st, u, cfg=None: [m for m in remind({**arg, "cfg": cfg or arg["cfg"]}, st, u) if "Leave now" in m]
-    assert said(today(), user(drug=90000, active_ago=5 * H)) == []
+    others = {**arg["cfg"], "restock_watch": ["Shark Fin", "Meteorite Fragment"]}
+    assert said(today(), user(drug=90000, active_ago=5 * H), others) == []
+    assert len(said(today(), user(drug=90000, active_ago=5 * H))) == 1  # the main item is worth waking up for
     assert said(today(), user(drug=90000, dest="UAE", left=5000)) == []
     assert said({**today(), "oc_last": {"in_oc": True, "oc_id": 1, "ready_at": time.time() + 2 * H}}, user(drug=90000)) == []
     assert said(today(), user(drug=90000), {**arg["cfg"], "restock_watch": []}) == []
@@ -121,9 +127,76 @@ def test_no_leave_message_when_asleep_away_held_or_not_watched(arg):
 def test_plan_lists_timed_runs_and_landing_gives_the_restock_time(arg):
     after(arg, 30)
     p = main.day_plan(user(), {}, arg["cfg"], None)
-    assert "Meteorite Fragment (Argentina): leave" in p["timed"][0] and "TIMED TO A RESTOCK" in plan.plan_text(p, time.time())
+    assert p["timed"] == [] and "METEORITE FRAGMENT FLIGHTS" in plan.plan_text(p, time.time()) and len(p["main"]["lines"]) >= 3
+    p = main.day_plan(user(), {}, {**arg["cfg"], "restock_watch": ["Shark Fin", "Meteorite Fragment"]}, None)
+    assert p["main"] is None and "Meteorite Fragment (Argentina): leave" in p["timed"][0]
     msg = remind(arg, today(), user(dest="Argentina", drug=90000))
     assert len(msg) == 1 and "sold out right now. Restock expected about" in msg[0]
     arg["frag"] = 4000
     msg = remind(arg, today(), {**user(dest="Argentina", drug=90000), "money_onhand": 9e6})
     assert "buy 24 x Meteorite Fragment" in msg[0]
+
+
+T0 = 1798864200  # 2 Jan 2027, 10:00 IST
+FRAG = {"country": "Argentina", "name": "Meteorite Fragment", "mins": 215, "one_way": 108, "trip": 2365000, "need_cash": 8832000}
+CAMEL = {"country": "UAE", "name": "Camel Plushie", "mins": 364, "one_way": 181, "trip": 1338000, "need_cash": 336000, "avg_wait": 9}
+SHORT = {"country": "Mexico", "name": "Dahlia", "mins": 40, "one_way": 20, "trip": 250000, "need_cash": 9000, "avg_wait": 0}
+
+
+def build(first, last, others=(), **k):
+    live = {"home_at": T0, "energy": 20, "energy_max": 100, "energy_full_at": T0 + 4 * H, "booster_at": T0 + 20 * H, "drug_at": T0 + 20 * H,
+            "oc_at": None, "awake_until": T0 + 14 * H, **k}
+    return plan.build_plan(T0, live, CAMEL, CAMEL, 24, {"run": FRAG, "windows": [(T0 + first * H, T0 + last * H, .93)]}, others)
+
+
+def test_plan_fits_a_camel_run_before_the_fragment_flight():
+    steps = build(8.6, 9.2)
+    main_step = next(s for s in steps if s["kind"] == "main")
+    flights = [s for s in steps if s["kind"] == "fly" and s["at"] < main_step["at"]]
+    assert len(flights) == 1 and flights[0]["home"] <= main_step["at"]
+    assert T0 + 8.6 * H <= main_step["at"] <= T0 + 9.2 * H
+    cash = next(s for s in steps if s["kind"] == "cash")
+    assert cash["at"] == main_step["at"] - 600 and "$8,832,000" in cash["text"]
+    assert next(s for s in steps if s["kind"] == "sell")["at"] == main_step["home"]
+
+
+def test_plan_waits_or_takes_a_short_run_when_camels_would_miss_it():
+    steps = build(3, 3.5)
+    assert [s["kind"] for s in steps if s["kind"] in ("fly", "wait", "main")][:2] == ["wait", "main"]
+    steps = build(3, 3.5, others=[SHORT])
+    before = [s for s in steps if s["kind"] in ("fly", "wait", "main")]
+    assert "Mexico" in before[0]["text"] and any(s["kind"] == "main" for s in before)
+
+
+def test_fragment_flight_never_risks_the_organized_crime_or_lands_while_asleep():
+    assert not any(s["kind"] == "main" for s in build(3, 3.5, oc_at=T0 + 5 * H))
+    assert not any(s["kind"] == "main" for s in build(13, 13.5))
+
+
+def test_windows_list_one_per_restock_and_get_less_certain():
+    fc = restock.forecast(restock.cycles(switches()), (SOLD_OUT + 30) * 60, False)
+    w = restock.windows(fc, 108)
+    assert len(w) >= 2 and w[0][2] > .85 and w[1][2] < w[0][2] and w[1][0] - w[0][1] > 10 * 60
+
+
+def test_sold_out_for_hours_suggests_another_item_but_due_soon_waits(arg, monkeypatch):
+    stocks, catalog = main.yata_export(), {**main.items(), "256": ["Tear Gas", 52838]}
+    stocks["stocks"]["arg"]["stocks"].append({"id": 256, "name": "Tear Gas", "quantity": 90, "cost": 15000})
+    monkeypatch.setattr(main, "yata_export", lambda: stocks)
+    monkeypatch.setattr(main, "items", lambda: catalog)
+    there = {**user(dest="Argentina", drug=90000), "money_onhand": 9e6}
+    after(arg, 30)
+    assert "buy 24 x Tear Gas" in remind(arg, today(), there)[0]
+    after(arg, 30)
+    wait = next(r for r in main.travel_runs(arg["cfg"])[0] if r["code"] == "arg" and r["id"] == 1488)
+    after(arg, 30 + (wait["restock_at"] - time.time()) / 60 - 10)
+    st = today()
+    msg = remind(arg, st, there)
+    assert len(msg) == 1 and "isn't back yet" in msg[0] and remind(arg, st, there) == []
+
+
+def test_cash_warning_is_quiet_only_while_the_money_is_for_a_run(arg):
+    after(arg, 30)
+    assert main.cash_needed_now({**user(dest="Argentina", left=900), "money_onhand": 9e6}, arg["cfg"])
+    assert not main.cash_needed_now({**user(), "money_onhand": 9e6}, arg["cfg"])
+    assert main.main_country(arg["cfg"]) == "arg"

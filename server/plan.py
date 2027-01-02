@@ -6,6 +6,8 @@ JUMP_CANDIES = 48  # 48 x 30 min of booster cooldown fills Torn's 24-hour limit
 HOME_MIN = 20      # minutes at home between flights: sell, nerve, gym
 BUY_MIN = 5        # minutes abroad when the item is in stock
 STACK = 4          # Xanax in a stack: 250 energy each, up to Torn's 1,000 limit
+FILLER_MIN = 200000  # a run before the main one must earn at least this
+CASH_MIN = 10      # minutes before the main flight to turn points into cash
 XANAX_GAP = 7 * 3600  # middle of the 6 to 8 hour cooldown, for doses not taken yet
 
 
@@ -51,9 +53,12 @@ def jump_ready_at(now, live):
     return max(now, live["energy_full_at"], live["booster_at"], live["drug_at"])
 
 
-def build_plan(now, live, awake, sleep, cap):
+def build_plan(now, live, awake, sleep, cap, main=None, others=()):
     """live: home_at, energy, energy_max, energy_full_at, booster_at, drug_at, oc_at (or None), awake_until,
-    and stack = Xanax already taken in a running stack, or None."""
+    and stack = Xanax already taken in a running stack, or None.
+    main: the run everything else is planned around, {"run": row, "windows": [(leave from, leave until, chance)]} in timestamps.
+    others: runs to fill the time before it when neither awake nor sleep is back soon enough."""
+    windows = list(main["windows"]) if main else []
     steps, t = [], max(now, live["home_at"])
     energy_t, energy, top = now, live["energy"], live["energy_max"] or 100
     cooldown_at = max(live["booster_at"], live["drug_at"])
@@ -66,7 +71,13 @@ def build_plan(now, live, awake, sleep, cap):
     def add(at, kind, text, **more):
         steps.append({"at": int(at), "kind": kind, "text": text, **more})
 
-    for _ in range(8):
+    def reachable(w, t):
+        """You're home, awake on landing and not needed for the organized crime."""
+        go = max(w[0], t)
+        return (go + (main["run"]["one_way"] + 15) * 60 <= live["awake_until"]
+                and not crime_blocks(live.get("oc_at"), go, go + (main["run"]["mins"] + 30) * 60))
+
+    for _ in range(10):
         if t >= live["awake_until"]:
             break
         oc = live.get("oc_at")
@@ -88,7 +99,7 @@ def build_plan(now, live, awake, sleep, cap):
                     add(at, "jump", f"Stack jump: {JUMP_CANDIES} candies, then 1 Ecstasy, then train all 1,000 energy before {clock(at + 900)}.")
                     stack = stack_jump = None
                     jumped, energy, energy_t, leave = True, 0, at, at + 15 * 60
-        elif not jumped and ready - t <= 45 * 60:  # worth a short wait: a jump is most of the day's gains
+        elif not jumped and ready - t <= 45 * 60 and not (windows and t < windows[0][1] < next_quarter(ready) + 15 * 60):  # worth a short wait: a jump is most of the day's gains
             at = next_quarter(ready)
             add(at, "jump", f"Candy jump: {JUMP_CANDIES} candies, then 1 Ecstasy, then train all energy before {clock(at + 900)}.")
             jumped, energy, energy_t = True, 0, at
@@ -100,9 +111,14 @@ def build_plan(now, live, awake, sleep, cap):
                 add(t, "gym", f"Train about {int(energy_at(t) // 5 * 5)} energy.")
                 energy, energy_t = 0, t
 
+        windows = [w for w in windows if w[1] >= leave]
+        anchor = windows[0] if windows else None
+
         def fits(r):
             """Not if the crime comes due while you're away, and only if you're awake to buy on landing."""
             home = leave + (r["mins"] + (r.get("avg_wait") or 0) + BUY_MIN) * 60
+            if anchor and home + HOME_MIN * 60 > anchor[1]:
+                return False  # back too late for the main run
             if stack_jump and stack_jump < live["awake_until"] and home > stack_jump + 15 * 60:
                 return False  # the stack jump needs you in Torn
             return not crime_blocks(oc, leave, home) and leave + (r["one_way"] + 15) * 60 <= live["awake_until"]
@@ -117,6 +133,20 @@ def build_plan(now, live, awake, sleep, cap):
             run, last = sleep, True
         elif awake and fits(awake):
             run, last = awake, leave + span(awake) > live["awake_until"]
+        if run is None and anchor:
+            run = next((x for x in others if x["trip"] >= FILLER_MIN and fits(x)), None)
+        if run is None and anchor and reachable(anchor, leave):
+            m, go = main["run"], max(anchor[0], leave)
+            if go - leave > 20 * 60:
+                add(leave, "wait", f"Stay in Torn. No worthwhile run gets you back before the {m['name']} flight.")
+            add(max(t, go - CASH_MIN * 60), "cash", f"Get ${m['need_cash']:,.0f} in cash by selling points, and no more than that.")
+            there, t = go + m["one_way"] * 60, go + (m["mins"] + BUY_MIN) * 60
+            until = f" (any time until {clock(anchor[1])})" if anchor[1] - go >= 10 * 60 else ""
+            add(go, "main", f"Fly to {m['country']} for {cap} x {m['name']}{until}. Land {clock(there)} with a {anchor[2]:.0%} chance of stock. "
+                            f"Be on the page when you land, buy and fly straight back. Home about {clock(t)}, about ${m['trip']:,.0f} profit.", home=int(t))
+            add(t, "sell", f"List the {cap} {m['name']}s just under the cheapest listing. Put the money into points when they sell.")
+            windows.pop(0)
+            continue
         if run is None:
             if oc and leave < oc + 600 and oc <= live["awake_until"]:
                 add(leave, "wait", f"Don't fly. Stay in Torn until your organized crime starts at about {clock(oc)}.")
@@ -152,6 +182,8 @@ def plan_text(p, now):
     out = ["Your plan from now"]
     for s in p["steps"]:
         out.append(f"{day_clock(s['at'], now)}: {s['text']}")
+    if p.get("main"):
+        out += ["", p["main"]["name"].upper() + " FLIGHTS", *p["main"]["lines"]]
     if p.get("timed"):
         out += ["", "TIMED TO A RESTOCK", *p["timed"]]
     if p["progress"]:
