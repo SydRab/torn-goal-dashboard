@@ -63,7 +63,7 @@ DEFAULT_CFG = {
     "forum_digest_ist": "09:00",
     "forum_topics": ["travel", "flying", "plushie", "flower", "private island", "airstrip", "xanax", "ecstasy", "happy jump",
                      "candy", "gym", "shoplifting", "binder", "organized crime", "OC", "stock", "bank", "update", "bug"],
-    "restock_watch": ["Meteorite Fragment", "Ambergris Lump", "Raw Ivory"],  # "leave now" messages timed to the next restock
+    "restock_watch": ["Meteorite Fragment"],  # "leave now" messages timed to the next restock. The day is planned around the first one
     "market_every_min": 30,
     "watchlist": ["Xanax", "Ecstasy", "Lollipop", "Box of Chocolates", "Bag of Bon Bons", "Energy Drink",
                   "Camel Plushie", "Panda Plushie", "Lion Plushie", "Dahlia", "Orchid", "Ceibo Flower", "Edelweiss"],
@@ -266,7 +266,7 @@ def scan_market(cfg):
     by_name = {v[0].lower(): k for k, v in cat.items() if v[0]}
     fee = cfg["fee_pct"] / 100
     rows = []
-    names = list(dict.fromkeys([*cfg["watchlist"], *cfg.get("sell_list", [])]))
+    names = list(dict.fromkeys([*cfg["watchlist"], *cfg.get("sell_list", []), *(cfg.get("restock_watch") or [])]))
     for name in names:
         iid = by_name.get(str(name).lower())
         if not iid:
@@ -554,7 +554,7 @@ MESSAGES = {
     "no_oc": "You're not in an organized crime. Join one on the faction OC page.",
     "oc_soon": "Your OC is ready within the hour. Stay in Torn, don't fly.",
     "bank": "City Bank investment is free. Reinvest.",
-    "cash": "Cash on hand can be mugged. Move it to the faction vault.",
+    "cash": "Cash on hand can be mugged. Buy points with it (on 2 Jan you got 99.8% back when you sold them), or move it to the faction.",
 }
 
 
@@ -1287,6 +1287,61 @@ def timed_runs(rows):
     return sorted(good, key=lambda r: -r["trip"] * r["leave_chance"] / r["mins"])
 
 
+def main_name(cfg):
+    return str((cfg.get("restock_watch") or [""])[0])
+
+
+def main_run(rows, cfg, now):
+    """The run the day is planned around, with every good time to leave in the next 48 hours, or None."""
+    r = next((r for r in rows if r["name"].lower() == main_name(cfg).lower() and r["trip"] > 0), None)
+    fc = (_forecasts.get((r["code"], to_int(r["id"]))) or (0, 0, None))[2] if r else None
+    if not fc:
+        return None
+    wins = [(now + a * 60, now + b * 60, c) for a, b, c in restock.windows(fc, r["one_way"])][:3]
+    end = island_end(cfg)
+    lines = [f"Leave {plan.day_clock(a, now)}" + (f" to {plan.clock(b)}" if b - a >= 600 else "") + f": {c:.0%} chance of stock."
+             + (" Your island will have ended, so fewer slots and a longer flight unless you renew." if end and a + r["mins"] * 60 > end else "")
+             for a, b, c in wins]
+    return {"run": r, "windows": wins, "name": r["name"], "lines": [
+        f"{restock_text(r, now)}. About {money(r['trip'])} profit a trip, {money(r['need_cash'])} in cash needed.", *lines]}
+
+
+def points_price():
+    """Cheapest point on the points market, or None."""
+    def load():
+        d = torn("https://api.torn.com/market/?selections=pointsmarket").get("pointsmarket") or {}
+        return min((v["cost"] for v in d.values() if v.get("cost")), default=None)
+    try:
+        return cached("points_price", 600, load)
+    except Exception as e:
+        print("points:", e)
+        return None
+
+
+def cash_step(x, u):
+    """How to get from the cash on hand to what the run costs, or "" when it's about right."""
+    hand, pts, need = to_float(u.get("money_onhand")) or 0, to_int(u.get("points")) or 0, x["need_cash"]
+    if hand > need + 1000000:
+        return f"You have {money(hand)} on hand. Put {money(hand - need)} into points so it can't be mugged."
+    if hand >= need:
+        return ""
+    short, price = need - hand, points_price()
+    n = -(-short // price) if price else 0
+    if n and pts >= n:
+        return f"Sell {n:,.0f} points at about {money(price)} each for the {money(short)} you still need."
+    return f"You have {money(hand)} on hand, so you need {money(short)} more" + (f" and your {pts:,} points cover {money(pts * price)}." if price and pts else ".")
+
+
+def lowest_listing(name):
+    try:
+        rows = bq_query(f"""SELECT lowest FROM {T}.market_prices` WHERE ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 3 HOUR)
+            AND LOWER(item) = LOWER(@name) AND lowest IS NOT NULL ORDER BY ts DESC LIMIT 1""", [bigquery.ScalarQueryParameter("name", "STRING", name)])
+        return rows[0]["lowest"] if rows else None
+    except Exception as e:
+        print("lowest listing:", e)
+        return None
+
+
 def restock_text(r, now):
     if r.get("sells_out_at"):
         return f"In stock now ({r['qty']:,}), sells out about {plan.day_clock(r['sells_out_at'], now)}"
@@ -1302,8 +1357,9 @@ def timed_line(r, now):
             f"carry {money(r['need_cash'])}.")
 
 
-def leave_reminders(r, rows, u, place, left, oc_at, now, cap):
-    """One heads-up within the hour before, then one "leave now", per restock of a watched item."""
+def leave_reminders(r, rows, u, place, left, oc_at, now, cap, cfg):
+    """One heads-up within the hour before, one to get the cash, then one "leave now", per restock of a watched item.
+    The main item's messages come even while you seem asleep: it's the run worth waking up for."""
     la = to_int((u.get("last_action") or {}).get("timestamp")) or 0
     told, runs = r.setdefault("leave", {}), timed_runs(rows)
     for name, t in list(told.items()):  # the next restock gets its own messages
@@ -1311,26 +1367,34 @@ def leave_reminders(r, rows, u, place, left, oc_at, now, cap):
         if now - max(t.values()) > 3600 and (x is None or x["leave_in"] > 60):
             told.pop(name)
     home_min = 0 if place == "home" else left / 60 if place == "back" else None
-    if home_min is None or now - la > 3 * 3600 or (u.get("status") or {}).get("state") in ("Hospital", "Jail"):
+    runs = [x for x in runs if now - la <= 3 * 3600 or x["name"].lower() == main_name(cfg).lower()]
+    if home_min is None or (u.get("status") or {}).get("state") in ("Hospital", "Jail"):
         return 0
     runs = [x for x in runs if x["leave_until"] >= home_min
             and not plan.crime_blocks(oc_at, now + x["leave_in"] * 60, now + (max(x["leave_in"], home_min) + x["mins"] + 30) * 60)]
-    hand = to_float(u.get("money_onhand")) or 0
     ready = [x for x in runs if x["leave_in"] <= 5 and place == "home" and "go" not in told.get(x["name"], {})]
-    soon = [x for x in runs if 5 < x["leave_in"] <= 60 and not told.get(x["name"])]
+    cash = [x for x in runs if 5 < x["leave_in"] <= 15 and place == "home" and "cash" not in told.get(x["name"], {})]
+    soon = [x for x in runs if 15 < x["leave_in"] <= 60 and not told.get(x["name"])]
     if ready:
         x = ready[0]
-        short = f" You have {money(hand)} on hand, so take out {money(x['need_cash'] - hand)} first." if hand < x["need_cash"] else ""
+        short = cash_step(x, u)
         until = f" Leave by {plan.clock(now + x['leave_until'] * 60)}." if x["leave_until"] >= 10 else ""
         telegram(f"Leave now for {x['country']}: {cap} x {x['name']}. {restock_text(x, now)}. You'd land about "
                  f"{plan.clock(now + x['one_way'] * 60)}, with a {x['leave_chance']:.0%} chance of stock.{until} "
-                 f"Costs {money(x['need_cash'])}, about {money(x['trip'])} profit.{short}")
+                 f"Costs {money(x['need_cash'])}, about {money(x['trip'])} profit.{' ' + short if short else ''}")
         for y in ready:
             told.setdefault(y["name"], {})["go"] = now
         return 1
+    if cash:
+        x, step = cash[0], cash_step(cash[0], u)
+        for y in cash:
+            told.setdefault(y["name"], {})["cash"] = now
+        if step:
+            telegram(f"Get ready for {x['country']}, leaving about {plan.clock(now + x['leave_in'] * 60)}. {step}")
+            return 1
     if soon:
         x = soon[0]
-        telegram(f"Coming up: {timed_line(x, now)} {restock_text(x, now)}. Don't start another flight before then.")
+        telegram(f"Coming up: {timed_line(x, now)} {restock_text(x, now)}. Don't start another flight before then, and keep your money in points until about 10 minutes before you leave.")
         for y in soon:
             told.setdefault(y["name"], {})["soon"] = now
         return 1
@@ -1421,6 +1485,8 @@ def day_plan(u, state, cfg, oc):
     rows, meta = runs_with_stock(cfg)
     awake, sleep = plan.pick_runs(rows)
     live = live_state(u, state, cfg, oc)
+    main = main_run(rows, cfg, now) if live["stack"] is None else None
+    others = sorted((r for r in rows if r["tradeable"] and r["risk"] == "ok"), key=lambda r: -r["trip"] / r["mins"])
     if live["oc_at"]:  # ready but not started: nobody knows when it will, so keep the next half hour free
         live["oc_at"] = max(live["oc_at"], now + 1800)
     g = goals_payload(cfg)
@@ -1435,8 +1501,9 @@ def day_plan(u, state, cfg, oc):
         progress = [{"label": "Xanax stack", "done": live["stack"] >= plan.STACK, "text": f"{live['stack']} of {plan.STACK} taken"},
                     *(x for x in progress if x["label"] not in STACK_PAUSES)]
     end = island_end(cfg)
-    timed = [timed_line(r, now) for r in timed_runs(rows)[:3]] if live["stack"] is None else []
-    return {"now": int(now), "timed": timed, "steps": plan.build_plan(now, live, awake, sleep, meta["capacity"]), "progress": progress,
+    timed = [timed_line(r, now) for r in timed_runs(rows) if not main or r["name"] != main["name"]][:3] if live["stack"] is None else []
+    return {"now": int(now), "timed": timed, "main": {"name": main["name"], "lines": main["lines"]} if main else None,
+            "steps": plan.build_plan(now, live, awake, sleep, meta["capacity"], main, others), "progress": progress,
             "jump_at": int(plan.jump_ready_at(now, live)), "stack": live["stack"], "candy": candy_line(),
             "island": f"Island until {plan.day_clock(end, now)}, {datetime.datetime.fromtimestamp(end, IST):%d %b}: "
                       f"{meta['capacity']} slots, flights 30% shorter." if end else None}
@@ -1522,12 +1589,26 @@ def plan_reminders(state, cfg, u, oc, woke):
         name = FLY[code][0]
         if place == "abroad":
             trip["landed"] = True
-        if (place == "abroad" or left <= 360) and not trip.get("buy"):
+        target = next((x for x in runs_with_stock(cfg)[0] if x["code"] == code and x["name"].lower() == main_name(cfg).lower()), None)
+        trip.setdefault("since", now) if place == "abroad" else None
+        # the main item is due any minute: wait for it instead of filling up with something else
+        due = (target is not None and target["qty"] < cap and bool(target.get("restock_at")) and target["restock_at"] - now <= 40 * 60
+               and now - trip.get("since", now) < 75 * 60)
+        if (place == "abroad" or left <= 360) and due and not trip.get("buy"):
+            if not trip.get("wait"):
+                telegram(f"{'Landing in ' + name + f' in {max(1, round(left / 60))} min' if place == 'out' else 'In ' + name}: {target['name']} isn't back yet. "
+                         f"{restock_text(target, now)}. Keep refreshing the shop and don't buy anything else yet.")
+                trip["wait"], sent = True, sent + 1
+        elif (place == "abroad" or left <= 360) and not trip.get("buy"):
             best, usual = stock_here(code, cfg, to_float(u.get("money_onhand")))
+            if target and not best:  # the next one is hours away: don't fly home empty
+                best = max((x for x in runs_with_stock(cfg)[0] if x["code"] == code and x["trip"] > 0 and x["qty"] >= cap
+                            and x["cost"] * cap <= (to_float(u.get("money_onhand")) or 0)), key=lambda x: x["trip"], default=None)
             when = f"Landing in {name} in {max(1, round(left / 60))} min" if place == "out" else f"In {name}"
             if best:
                 telegram(f"{when}: buy {cap} x {best['name']} ({money(best['cost'] * cap)}, {best['qty']:,} in stock, "
-                         f"about {money(best['trip'])} profit), then fly back at once.")
+                         f"about {money(best['trip'])} profit), then fly back at once."
+                         + (" Be on the page the moment you land: the longer you stay there, the likelier an attack." if target and best["name"] == target["name"] else ""))
                 trip["buy"], sent = True, sent + 1
             elif usual and not trip.get("wait"):
                 w = f" The usual wait is about {usual['avg_wait']:.0f} min." if usual.get("avg_wait") else ""
@@ -1536,20 +1617,22 @@ def plan_reminders(state, cfg, u, oc, woke):
                 telegram(f"{when}: {usual['name']} is sold out right now.{w} I'll message you when it's back.")
                 trip["wait"], sent = True, sent + 1
     elif place in ("back", "home"):
-        r.pop("trip", None)
+        was = r.pop("trip", None)
+        if was:
+            r["from"] = was["code"]
 
     timed = []
     if live["stack"] is None:  # a stack sets its own flight times
         rows = runs_with_stock(cfg)[0]
         timed = timed_runs(rows)
-        sent += leave_reminders(r, rows, u, place, left, live["oc_at"], now, cap)
+        sent += leave_reminders(r, rows, u, place, left, live["oc_at"], now, cap, cfg)
 
     known = oc if oc is not None else state.get("oc_last") or {}
     if live["oc_at"] and oc_hold(live["oc_at"], now):
         r["oc_held"] = known.get("oc_id")
     elif r.get("oc_held") and oc is not None and (not oc.get("in_oc") or oc.get("oc_id") != r["oc_held"]):
         if place == "home":  # the all-clear for the flight you were told to hold
-            fly = next((s for s in day_plan(u, state, cfg, oc)["steps"] if s["kind"] in ("fly", "jump", "oc", "wait")), None)
+            fly = next((s for s in day_plan(u, state, cfg, oc)["steps"] if s["kind"] in ("fly", "jump", "oc", "wait", "cash", "main")), None)
             telegram("Your organized crime is done, so you can fly again." + (f" Next run: {fly['text']}" if fly and fly["kind"] == "fly" else ""))
             r["fly_nag"], sent = True, sent + 1
         r["oc_held"] = None
@@ -1559,7 +1642,7 @@ def plan_reminders(state, cfg, u, oc, woke):
         la = to_int((u.get("last_action") or {}).get("timestamp")) or 0
         if (now - r["home_since"] >= 45 * 60 and not r.get("fly_nag") and now - la < 900 and free
                 and not (live["oc_at"] and live["oc_at"] - now < 4 * 3600)):
-            fly = next((s for s in day_plan(u, state, cfg, oc)["steps"] if s["kind"] in ("fly", "jump", "oc", "wait")), None)
+            fly = next((s for s in day_plan(u, state, cfg, oc)["steps"] if s["kind"] in ("fly", "jump", "oc", "wait", "cash", "main")), None)
             if fly and fly["kind"] == "fly":
                 wait = next((x for x in timed if x["leave_in"] * 60 < fly["home"] - now), None)  # it would be missed
                 telegram(f"You've been home 45 minutes. Next run: {fly['text']}" + (f" Or wait for this one: {timed_line(wait, now)}" if wait else ""))
@@ -1748,6 +1831,30 @@ def api_checklist():
     return jsonify(checklist=data)
 
 
+def main_country(cfg):
+    """Country code of the main item, or None."""
+    name = main_name(cfg).lower()
+    try:
+        return next((c for c, o in (yata_export().get("stocks") or {}).items() for it in o.get("stocks") or []
+                     if c in FLY and str(it.get("name")).lower() == name), None) if name else None
+    except Exception as e:
+        print("main country:", e)
+        return None
+
+
+def cash_needed_now(u, cfg):
+    """Cash on hand is meant for a run: you're flying out, abroad, or about to leave for the main item."""
+    place = where_now(u)[0]
+    if place in ("out", "abroad"):
+        return True
+    try:
+        rows = [x for x in timed_runs(runs_with_stock(cfg)[0]) if x["leave_in"] <= 15]
+    except Exception as e:
+        print("cash check:", e)
+        rows = []
+    return place == "home" and any((u.get("money_onhand") or 0) <= x["need_cash"] + 1000000 for x in rows)
+
+
 @app.post("/tasks/track")
 def task_track():
     token = request.headers.get("X-Task-Token", "")
@@ -1782,6 +1889,8 @@ def task_track():
     f = flags(u, cfg, oc)
     prev = state.get("flags")
     sent = 0
+    if f.get("cash") and cash_needed_now(u, cfg):
+        f["cash"] = False  # it's for the run you're on or about to start; the warning comes once you're back
     if prev is not None:
         # landing abroad has its own message with what to buy
         f["landed"] = bool(prev.get("flying")) and not f.get("flying") and where_now(u)[0] == "home"
@@ -1801,6 +1910,10 @@ def task_track():
                 hold = oc_hold(oc_due(oc, state), now) if k == "landed" else ""
                 if hold:
                     text = f"{text.replace(' Fly again within 20 minutes.', '')} {hold}"
+                if k == "landed" and not stacking and state.get("plan", {}).get("from") == main_country(cfg):
+                    low = lowest_listing(main_name(cfg))
+                    text = (f"You're home. List any {main_name(cfg)}s " + (f"just under {money(low)}, the cheapest listing at the last check" if low else "just under the cheapest listing")
+                            + ". Put your money into points when they sell. Then nerve and gym." + (f" {hold}" if hold else ""))
                 telegram(text + extra)
                 sent += 1
     state["flags"] = f

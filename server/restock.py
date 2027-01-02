@@ -7,7 +7,7 @@ import random
 
 MIN_CYCLES = 4         # fewer restocks seen than this: no forecast
 STEP = 5               # minutes between forecast points
-HORIZON = 24 * 60      # minutes ahead
+HORIZON = 48 * 60      # minutes ahead
 PATHS = 200
 MAX_GAP_MIN = 90       # a switch seen across a longer hole in the data is too vague to measure from
 BLUR = 15              # minutes either way: a switch happened somewhere between two checks
@@ -91,3 +91,26 @@ def best_leave(fc, one_way):
     while j + 1 < len(land) and land[j + 1] >= good:
         j += 1
     return i * STEP, j * STEP, max(land[i:j + 1])
+
+
+def windows(fc, one_way, floor=.5):
+    """Every good time to leave in the forecast: [(first minute, last minute, chance on landing)], one per restock.
+    Later ones are less certain, so their best chance is lower."""
+    k0 = round(one_way / STEP)
+    land, out, k = fc["chance"][k0:], [], 0
+    while k < len(land):
+        if land[k] < floor:
+            k += 1
+            continue
+        end = k
+        while end + 1 < len(land) and land[end + 1] >= floor:
+            end += 1
+        top = max(land[k:end + 1])
+        good = [x for x in range(k, end + 1) if land[x] >= top - .05]
+        last = good[0]
+        while last + 1 in good:
+            last += 1
+        if (end - k + 1) * STEP >= 30:  # shorter ones are noise
+            out.append((good[0] * STEP, last * STEP, top))
+        k = end + 1
+    return out

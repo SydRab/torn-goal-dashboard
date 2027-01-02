@@ -164,7 +164,7 @@ svg{display:block;width:100%}
     <label>Overnight trip destination<input id="c_overnight_trip"></label>
     <label>Private island with airstrip rented until (IST, YYYY-MM-DD HH:MM, blank = none)<input id="c_island_until" placeholder="2027-01-03 19:30"></label>
     <label>Xanax stack starts on (IST, YYYY-MM-DD, blank = none): 4 Xanax, then one 1,000-energy candy jump<input id="c_xanax_stack" placeholder="2026-12-28"></label>
-    <label>"Leave now" messages timed to a restock: item names, one per line<textarea id="c_restock_watch"></textarea></label>
+    <label>Items to time to their restock, one per line. Your day is planned around the first one<textarea id="c_restock_watch"></textarea></label>
     <label>Send the day plan by (IST, HH:MM) if I haven't seen you wake up<input id="c_plan_ist"></label>
   </div>
   <h3 style="margin-top:14px">Forum summary</h3>
@@ -359,7 +359,8 @@ function renderPlan(){
   const at=t=>new Date(t*1000).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',weekday:'short',hour:'numeric',minute:'2-digit'});
   $('dayPlan').className='';
   $('dayPlan').innerHTML=(PLAN.progress||[]).map(x=>`<div class="row"><span>${esc(x.label)} today</span><b class="${x.done?'good':''}">${esc(x.text)}</b></div>`).join('')+
-    `<div class="scroll" style="margin-top:8px"><table><tr><th>Time (IST)</th><th>Do</th></tr>${(PLAN.steps||[]).map(s=>`<tr><td style="white-space:nowrap;vertical-align:top">${at(s.at)}</td><td style="white-space:normal">${['jump','oc','xanax'].includes(s.kind)?`<b>${esc(s.text)}</b>`:esc(s.text)}</td></tr>`).join('')||'<tr><td colspan="2">Nothing fits before you sleep.</td></tr>'}</table></div>`+
+    `<div class="scroll" style="margin-top:8px"><table><tr><th>Time (IST)</th><th>Do</th></tr>${(PLAN.steps||[]).map(s=>`<tr><td style="white-space:nowrap;vertical-align:top">${at(s.at)}</td><td style="white-space:normal">${['jump','oc','xanax','main','cash'].includes(s.kind)?`<b>${esc(s.text)}</b>`:esc(s.text)}</td></tr>`).join('')||'<tr><td colspan="2">Nothing fits before you sleep.</td></tr>'}</table></div>`+
+    (PLAN.main?`<h3 style="margin-top:12px">${esc(PLAN.main.name)} flights</h3>${PLAN.main.lines.map((x,i)=>i?`<div class="row"><span>${esc(x)}</span></div>`:`<p>${esc(x)}</p>`).join('')}`:'')+
     ((PLAN.timed||[]).length?`<h3 style="margin-top:12px">Timed to a restock</h3>${PLAN.timed.map(x=>`<p>${esc(x)}</p>`).join('')}`:'')+
     [PLAN.candy,PLAN.island].filter(Boolean).map(x=>`<p class="mut">${esc(x)}</p>`).join('');
 }

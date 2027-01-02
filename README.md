@@ -60,7 +60,9 @@ Stock abroad is saved every 5 minutes. `abroad_switches` lists each time an item
 
 - **The idea:** the wait starts when an item sells out, and for each item it is nearly the same every time. The forecast takes the last sell-out, adds the waits and stays seen in the last 14 days, and plays 200 futures forward. The share of futures with stock at a given minute is the chance shown.
 - **Travel tab:** chance of stock when you land, next restock and best time to leave for every run with at least 4 waits on record. "Worth timing to a restock" lists runs to wait for. The calculator lets you change slots, prices, fee, ticket, flight time and waiting time.
-- **Telegram:** for the items in Settings → "Leave now" messages, one heads-up in the hour before and one "leave now" per restock. Only while you're home and active in the last 3 hours, not during a Xanax stack, and never if you could miss your organized crime. Nothing is sent below a 70% chance.
+- **Telegram:** for the items in Settings → "Leave now" messages, one heads-up in the hour before and one "leave now" per restock. Only while you're home, and for items other than the main one only if you were active in the last 3 hours. Not during a Xanax stack, and never if you could miss your organized crime. Nothing is sent below a 70% chance.
+- **Main item:** the first item in that list, Meteorite Fragment by default. `build_plan` puts its flights in first, fills the time before with runs that get you home at least 20 minutes before the last good time to leave, and shows every good time to leave in the next 48 hours. Its Telegram steps are: heads-up, get the cash, leave, be on the page to buy, list and put the money in points. They're sent even when you seem asleep.
+- **Cash:** the cash warning stays quiet while the money is for a run you're on or about to start.
 - **Tickets:** $0 while the island is rented, because the log shows no fee on airstrip flights.
 
 ## Day plan and island week
