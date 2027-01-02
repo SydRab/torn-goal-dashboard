@@ -228,7 +228,7 @@ CREATE TABLE IF NOT EXISTS `torn-tracker-518400.torn.oc_status` (
   ready_at TIMESTAMP, position STRING, pass_rate INT64)
 PARTITION BY DATE(ts);
 
--- TRAVEL: abroad stock history (YATA, every 30 min) and your own flight profile from the log.
+-- TRAVEL: abroad stock history (YATA, every 5 min, every 30 before January 2027) and your own flight profile from the log.
 CREATE TABLE IF NOT EXISTS `torn-tracker-518400.torn.abroad_stock` (
   ts TIMESTAMP, country STRING, item_id INT64, item STRING, qty INT64, cost INT64, yata_update TIMESTAMP)
 PARTITION BY DATE(ts);
@@ -240,9 +240,19 @@ WITH s AS (
     TIMESTAMP_DIFF(ts, LAG(ts) OVER (PARTITION BY country, item_id ORDER BY ts), SECOND) / 60 mins
   FROM `torn-tracker-518400.torn.abroad_stock` WHERE ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 6 HOUR)
 )
-SELECT country, item_id, SUM(GREATEST(prev_qty - qty, 0)) sold, SUM(mins) mins,
-  SAFE_DIVIDE(SUM(GREATEST(prev_qty - qty, 0)), SUM(mins)) per_min
-FROM s WHERE prev_qty IS NOT NULL GROUP BY 1, 2;
+SELECT country, item_id, SUM(prev_qty - qty) sold, SUM(mins) mins, SAFE_DIVIDE(SUM(prev_qty - qty), SUM(mins)) per_min
+FROM s WHERE prev_qty > 0 AND qty <= prev_qty GROUP BY 1, 2;  -- only while there was something to buy, or the pace looks too slow
+
+-- Each time an abroad item sold out (up = false) or came back (up = true, 20+ units) in the last 14 days.
+-- The moment is the midpoint between the two checks around it; gap_min says how far apart those were. server/restock.py reads this.
+CREATE OR REPLACE VIEW `torn-tracker-518400.torn.abroad_switches` AS
+WITH s AS (
+  SELECT country, item_id, item, ts, qty >= 20 up, LAG(qty >= 20) OVER w prev_up, LAG(ts) OVER w prev_ts
+  FROM `torn-tracker-518400.torn.abroad_stock` WHERE ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 14 DAY)
+  WINDOW w AS (PARTITION BY country, item_id ORDER BY ts)
+)
+SELECT country, item_id, item, up, DIV(UNIX_SECONDS(prev_ts) + UNIX_SECONDS(ts), 2) switched, TIMESTAMP_DIFF(ts, prev_ts, SECOND) / 60 gap_min
+FROM s WHERE up != prev_up;
 
 -- Your real one-way flight times (seconds), ticket costs and carrying capacity, from Travel log entries.
 -- Torn country ids: 2 Mexico, 3 Hawaii, 4 South Africa, 5 Japan, 6 China, 7 Argentina, 8 Switzerland, 9 Canada, 10 UK, 11 UAE, 12 Cayman.

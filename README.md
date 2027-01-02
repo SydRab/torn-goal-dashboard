@@ -54,6 +54,15 @@ The Merits tab (`/api/merits`, cached 10 minutes) lists the honors from the foru
 - **Groups:** ours, not the guide's colors, which don't come through the API.
 - **Unspent merits:** honors + medals + bought merits, minus the cost of your current upgrades. An estimate.
 
+## Restock times and profit calculator
+
+Stock abroad is saved every 5 minutes. `abroad_switches` lists each time an item sold out or came back, and `server/restock.py` turns that into a forecast.
+
+- **The idea:** the wait starts when an item sells out, and for each item it is nearly the same every time. The forecast takes the last sell-out, adds the waits and stays seen in the last 14 days, and plays 200 futures forward. The share of futures with stock at a given minute is the chance shown.
+- **Travel tab:** chance of stock when you land, next restock and best time to leave for every run with at least 4 waits on record. "Worth timing to a restock" lists runs to wait for. The calculator lets you change slots, prices, fee, ticket, flight time and waiting time.
+- **Telegram:** for the items in Settings → "Leave now" messages, one heads-up in the hour before and one "leave now" per restock. Only while you're home and active in the last 3 hours, not during a Xanax stack, and never if you could miss your organized crime. Nothing is sent below a 70% chance.
+- **Tickets:** $0 while the island is rented, because the log shows no fee on airstrip flights.
+
 ## Day plan and island week
 
 `server/plan.py` builds a timed list from live bars, cooldowns, flights, OC time and the two best runs. It shows on the Now tab and goes to Telegram when you wake up (first action after 4.5 quiet hours), or by 12:00 IST if no wake-up was seen.

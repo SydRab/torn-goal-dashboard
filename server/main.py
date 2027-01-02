@@ -22,6 +22,7 @@ from google.cloud import bigquery, storage
 import forum
 import merits
 import plan
+import restock
 
 PROJECT = os.environ.get("PROJECT", "")
 BUCKET = os.environ.get("BUCKET", "")
@@ -62,6 +63,7 @@ DEFAULT_CFG = {
     "forum_digest_ist": "09:00",
     "forum_topics": ["travel", "flying", "plushie", "flower", "private island", "airstrip", "xanax", "ecstasy", "happy jump",
                      "candy", "gym", "shoplifting", "binder", "organized crime", "OC", "stock", "bank", "update", "bug"],
+    "restock_watch": ["Meteorite Fragment", "Ambergris Lump", "Raw Ivory"],  # "leave now" messages timed to the next restock
     "market_every_min": 30,
     "watchlist": ["Xanax", "Ecstasy", "Lollipop", "Box of Chocolates", "Bag of Bon Bons", "Energy Drink",
                   "Camel Plushie", "Panda Plushie", "Lion Plushie", "Dahlia", "Orchid", "Ceibo Flower", "Edelweiss"],
@@ -80,6 +82,7 @@ UA = "Mozilla/5.0 (compatible; torn-goal-dashboard/1.0; +https://github.com/SydR
 app = Flask(__name__)
 _clients = {}
 _cache = {}
+_forecasts = {}
 _fails = {}
 
 
@@ -396,6 +399,7 @@ def at_ist(hhmm, window_min):
 
 
 AIRSTRIP_SPEED, AIRSTRIP_SLOTS = 0.7, 5
+STOCK_MIN = 20  # fewer units than this abroad counts as sold out (the abroad_switches view uses the same number)
 
 
 def flight_mins(code, prof, island):
@@ -1054,7 +1058,7 @@ def yata_export():
 
 
 def record_abroad_stock():
-    """Every market scan: abroad stock -> BigQuery, so sell-out speed per item can be measured."""
+    """Every run: abroad stock -> BigQuery. Restocks and sell-outs are timed from these rows, so closer checks mean better forecasts."""
     rows = []
     for code, o in (yata_export().get("stocks") or {}).items():
         if code not in FLY:
@@ -1073,6 +1077,35 @@ def travel_profile():
             f"SELECT country, item_id, per_min, mins FROM `{PROJECT}.{DATASET}.abroad_sell_rate` WHERE mins >= 60")}
         return prof, rates
     return cached("travel_profile", 600, load)
+
+
+def stock_cycles():
+    """(country, item id) -> how long it stays sold out and in stock, and when it last switched."""
+    def load():
+        seen = {}
+        for r in bq_query(f"SELECT country, item_id, switched, up, gap_min FROM {T}.abroad_switches` ORDER BY switched"):
+            seen.setdefault((r["country"], r["item_id"]), []).append({"at": r["switched"], "up": r["up"], "gap_min": r["gap_min"]})
+        return {k: restock.cycles(v) for k, v in seen.items()}
+    try:
+        return cached("stock_cycles", 600, load)
+    except Exception as e:  # no history: runs still show, without restock times
+        print("stock cycles:", e)
+        return {}
+
+
+def stock_forecast(code, item_id, qty, rate):
+    """Forecast for one item from its stock now, or None without enough history."""
+    cyc = stock_cycles().get((code, item_id))
+    if not cyc:
+        return None
+    up = qty >= STOCK_MIN
+    left = (qty - STOCK_MIN) / rate if up and rate else None
+    hit = _forecasts.get((code, item_id))
+    if hit and hit[0] == qty and time.time() - hit[1] < 120:
+        return hit[2]
+    fc = restock.forecast(cyc, time.time(), up, left)
+    _forecasts[(code, item_id)] = (qty, time.time(), fc)
+    return fc
 
 
 def travel_runs(cfg, cap=None, cash=None, speed=1.0):
@@ -1096,7 +1129,7 @@ def travel_runs(cfg, cap=None, cash=None, speed=1.0):
         one_way, back, measured = flight_mins(code, prof, island)
         if speed != 1:  # manual override in Settings: standard table x multiplier
             one_way = back = FLY[code][1] * speed
-        ticket = p.get("fee") or table_fee
+        ticket = 0 if island else p.get("fee") or table_fee  # your own plane has no ticket: the log shows no fee on airstrip flights
         age = time.time() - o["update"] if o.get("update") else 0
         for it in o.get("stocks") or []:
             mv = (cat.get(str(it.get("id"))) or [None, 0])[1]
@@ -1116,10 +1149,19 @@ def travel_runs(cfg, cap=None, cash=None, speed=1.0):
             each = mv * (1 - fee) - it["cost"]
             trip = each * cap - ticket
             mins = one_way + back
-            out.append({"country": FLY[code][0], "code": code, "name": it.get("name"), "id": it.get("id"),
+            fc = stock_forecast(code, to_int(it.get("id")), qty, rate) if trip > 0 else None
+            timing = {}
+            if fc:
+                chance = restock.chance_at(fc, one_way)
+                risk = "ok" if chance >= .8 else "tight" if chance >= .5 else "sold out" if qty <= 0 else "likely gone"
+                leave = restock.best_leave(fc, one_way)
+                timing = {"chance": chance, "restock_at": fc["next"], "restock_early": fc["early"], "restock_late": fc["late"],
+                          "sells_out_at": fc["sells_out"], "wait_typical": fc["wait_min"],
+                          "leave_in": leave[0], "leave_until": leave[1], "leave_chance": leave[2]}
+            out.append({**timing, "country": FLY[code][0], "code": code, "name": it.get("name"), "id": it.get("id"),
                         "cost": it["cost"], "mv": mv, "qty": qty, "at_arrival": at_arrival, "risk": risk,
                         "sell_per_hr": rate * 60 if rate is not None else None, "each": each, "trip": trip,
-                        "ticket": ticket, "ticket_est": not p.get("fee"), "mins": mins, "one_way": one_way,
+                        "ticket": ticket, "ticket_est": not island and not p.get("fee"), "mins": mins, "one_way": one_way,
                         "hr": trip / (mins / 60), "need_cash": it["cost"] * cap + ticket,
                         "affordable": None if cash is None else cash >= it["cost"] * cap + ticket,
                         "time_est": not measured, "age": age})
@@ -1232,6 +1274,69 @@ def stack_reminders(r, live, u, now):
     return 0
 
 
+def is_watched(cfg, name):
+    return str(name).lower() in {str(w).lower() for w in cfg.get("restock_watch") or []}
+
+
+TIMED_CHANCE = .7  # no "leave now" below this chance of finding stock
+
+
+def timed_runs(rows):
+    """Watched items worth timing, best profit per hour first, waiting before the flight not counted."""
+    good = [r for r in rows if r.get("watched") and r["trip"] > 0 and (r.get("leave_chance") or 0) >= TIMED_CHANCE]
+    return sorted(good, key=lambda r: -r["trip"] * r["leave_chance"] / r["mins"])
+
+
+def restock_text(r, now):
+    if r.get("sells_out_at"):
+        return f"In stock now ({r['qty']:,}), sells out about {plan.day_clock(r['sells_out_at'], now)}"
+    return (f"Restock expected about {plan.day_clock(r['restock_at'], now)} "
+            f"({plan.clock(r['restock_early'])} to {plan.clock(r['restock_late'])})")
+
+
+def timed_line(r, now):
+    go = "leave now" if r["leave_in"] <= 5 else f"leave {plan.day_clock(now + r['leave_in'] * 60, now)}"
+    if r["leave_until"] - r["leave_in"] >= 10:
+        go += f" to {plan.clock(now + r['leave_until'] * 60)}"
+    return (f"{r['name']} ({r['country']}): {go}, {r['leave_chance']:.0%} chance of stock, about {money(r['trip'])} profit, "
+            f"carry {money(r['need_cash'])}.")
+
+
+def leave_reminders(r, rows, u, place, left, oc_at, now, cap):
+    """One heads-up within the hour before, then one "leave now", per restock of a watched item."""
+    la = to_int((u.get("last_action") or {}).get("timestamp")) or 0
+    told, runs = r.setdefault("leave", {}), timed_runs(rows)
+    for name, t in list(told.items()):  # the next restock gets its own messages
+        x = next((x for x in runs if x["name"] == name), None)
+        if now - max(t.values()) > 3600 and (x is None or x["leave_in"] > 60):
+            told.pop(name)
+    home_min = 0 if place == "home" else left / 60 if place == "back" else None
+    if home_min is None or now - la > 3 * 3600 or (u.get("status") or {}).get("state") in ("Hospital", "Jail"):
+        return 0
+    runs = [x for x in runs if x["leave_until"] >= home_min
+            and not plan.crime_blocks(oc_at, now + x["leave_in"] * 60, now + (max(x["leave_in"], home_min) + x["mins"] + 30) * 60)]
+    hand = to_float(u.get("money_onhand")) or 0
+    ready = [x for x in runs if x["leave_in"] <= 5 and place == "home" and "go" not in told.get(x["name"], {})]
+    soon = [x for x in runs if 5 < x["leave_in"] <= 60 and not told.get(x["name"])]
+    if ready:
+        x = ready[0]
+        short = f" You have {money(hand)} on hand, so take out {money(x['need_cash'] - hand)} first." if hand < x["need_cash"] else ""
+        until = f" Leave by {plan.clock(now + x['leave_until'] * 60)}." if x["leave_until"] >= 10 else ""
+        telegram(f"Leave now for {x['country']}: {cap} x {x['name']}. {restock_text(x, now)}. You'd land about "
+                 f"{plan.clock(now + x['one_way'] * 60)}, with a {x['leave_chance']:.0%} chance of stock.{until} "
+                 f"Costs {money(x['need_cash'])}, about {money(x['trip'])} profit.{short}")
+        for y in ready:
+            told.setdefault(y["name"], {})["go"] = now
+        return 1
+    if soon:
+        x = soon[0]
+        telegram(f"Coming up: {timed_line(x, now)} {restock_text(x, now)}. Don't start another flight before then.")
+        for y in soon:
+            told.setdefault(y["name"], {})["soon"] = now
+        return 1
+    return 0
+
+
 def runs_with_stock(cfg):
     """travel_runs plus how often each item was in stock over the last 3 days and the usual wait for a restock."""
     rows, meta = travel_runs(cfg)
@@ -1241,7 +1346,8 @@ def runs_with_stock(cfg):
     for r in rows:
         a = seen.get((r["code"], to_int(r["id"]))) or {}
         out.append({**r, "in_stock": a.get("in_stock"), "avg_wait": a.get("avg_wait"),
-                    "tradeable": a.get("type") in ("Plushie", "Flower") or r["name"] == "Shark Fin"})
+                    "watched": is_watched(cfg, r["name"]),
+                    "tradeable": a.get("type") in ("Plushie", "Flower") or r["name"] == "Shark Fin" or is_watched(cfg, r["name"])})
     return out, meta
 
 
@@ -1329,7 +1435,8 @@ def day_plan(u, state, cfg, oc):
         progress = [{"label": "Xanax stack", "done": live["stack"] >= plan.STACK, "text": f"{live['stack']} of {plan.STACK} taken"},
                     *(x for x in progress if x["label"] not in STACK_PAUSES)]
     end = island_end(cfg)
-    return {"now": int(now), "steps": plan.build_plan(now, live, awake, sleep, meta["capacity"]), "progress": progress,
+    timed = [timed_line(r, now) for r in timed_runs(rows)[:3]] if live["stack"] is None else []
+    return {"now": int(now), "timed": timed, "steps": plan.build_plan(now, live, awake, sleep, meta["capacity"]), "progress": progress,
             "jump_at": int(plan.jump_ready_at(now, live)), "stack": live["stack"], "candy": candy_line(),
             "island": f"Island until {plan.day_clock(end, now)}, {datetime.datetime.fromtimestamp(end, IST):%d %b}: "
                       f"{meta['capacity']} slots, flights 30% shorter." if end else None}
@@ -1359,11 +1466,12 @@ def track_wake(state, u):
     return False
 
 
-def stock_here(code, cfg):
-    """(best item to buy now, best item usually sold there) in one country."""
-    rows, _ = runs_with_stock(cfg)
+def stock_here(code, cfg, cash=None):
+    """(best item to buy now, best item usually sold there) in one country, among what your cash covers."""
+    rows, meta = runs_with_stock(cfg)
     here = [r for r in rows if r["code"] == code and r["trip"] > 0 and r["tradeable"]]
-    ready = [r for r in here if r["risk"] not in ("sold out", "not enough stock")]
+    here = [r for r in here if cash is None or r["cost"] * meta["capacity"] <= cash] or here
+    ready = [r for r in here if r["qty"] >= meta["capacity"]]
     return max(ready, key=lambda r: r["trip"], default=None), max(here, key=lambda r: r["trip"], default=None)
 
 
@@ -1415,7 +1523,7 @@ def plan_reminders(state, cfg, u, oc, woke):
         if place == "abroad":
             trip["landed"] = True
         if (place == "abroad" or left <= 360) and not trip.get("buy"):
-            best, usual = stock_here(code, cfg)
+            best, usual = stock_here(code, cfg, to_float(u.get("money_onhand")))
             when = f"Landing in {name} in {max(1, round(left / 60))} min" if place == "out" else f"In {name}"
             if best:
                 telegram(f"{when}: buy {cap} x {best['name']} ({money(best['cost'] * cap)}, {best['qty']:,} in stock, "
@@ -1423,10 +1531,18 @@ def plan_reminders(state, cfg, u, oc, woke):
                 trip["buy"], sent = True, sent + 1
             elif usual and not trip.get("wait"):
                 w = f" The usual wait is about {usual['avg_wait']:.0f} min." if usual.get("avg_wait") else ""
+                if usual.get("restock_at"):
+                    w = f" {restock_text(usual, now)}."
                 telegram(f"{when}: {usual['name']} is sold out right now.{w} I'll message you when it's back.")
                 trip["wait"], sent = True, sent + 1
     elif place in ("back", "home"):
         r.pop("trip", None)
+
+    timed = []
+    if live["stack"] is None:  # a stack sets its own flight times
+        rows = runs_with_stock(cfg)[0]
+        timed = timed_runs(rows)
+        sent += leave_reminders(r, rows, u, place, left, live["oc_at"], now, cap)
 
     known = oc if oc is not None else state.get("oc_last") or {}
     if live["oc_at"] and oc_hold(live["oc_at"], now):
@@ -1445,7 +1561,8 @@ def plan_reminders(state, cfg, u, oc, woke):
                 and not (live["oc_at"] and live["oc_at"] - now < 4 * 3600)):
             fly = next((s for s in day_plan(u, state, cfg, oc)["steps"] if s["kind"] in ("fly", "jump", "oc", "wait")), None)
             if fly and fly["kind"] == "fly":
-                telegram(f"You've been home 45 minutes. Next run: {fly['text']}")
+                wait = next((x for x in timed if x["leave_in"] * 60 < fly["home"] - now), None)  # it would be missed
+                telegram(f"You've been home 45 minutes. Next run: {fly['text']}" + (f" Or wait for this one: {timed_line(wait, now)}" if wait else ""))
                 sent += 1
             r["fly_nag"] = True
     else:
@@ -1582,6 +1699,8 @@ def api_config():
         cfg["island_until"] = str(body["island_until"]).strip()
     if re.fullmatch(r"(20\d\d-(0[1-9]|1[0-2])-([0-2]\d|3[01]))?", str(body.get("xanax_stack", "x")).strip()):
         cfg["xanax_stack"] = str(body["xanax_stack"]).strip()
+    if isinstance(body.get("restock_watch"), list):
+        cfg["restock_watch"] = [str(x).strip()[:60] for x in body["restock_watch"] if str(x).strip()][:20]
     for k in ("goal_check_ist", "bedtime_ist", "forum_digest_ist", "plan_ist"):
         if re.fullmatch(r"\d{1,2}:\d{2}", str(body.get(k, ""))):
             cfg[k] = body[k]
@@ -1691,6 +1810,10 @@ def task_track():
         bq_load("snapshots", [snapshot_row(u)])
     except Exception as e:
         errors.append(f"snapshot: {e}")
+    try:
+        record_abroad_stock()
+    except Exception as e:
+        errors.append(f"abroad stock: {e}")
 
     rows = []
     if now - state.get("last_market", 0) >= cfg["market_every_min"] * 60:
@@ -1700,10 +1823,6 @@ def task_track():
             bq_load("market_prices", rows)
         except Exception as e:
             errors.append(f"market: {e}")
-        try:
-            record_abroad_stock()
-        except Exception as e:
-            errors.append(f"abroad stock: {e}")
         try:
             sent += market_alerts(state, cfg, now)
         except Exception as e:
