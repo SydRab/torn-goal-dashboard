@@ -42,6 +42,8 @@ td.n,th.n{text-align:right}.scroll{overflow-x:auto}
 textarea{min-height:140px;width:100%}
 #toast{position:fixed;right:16px;bottom:16px;display:grid;gap:8px;z-index:9}
 #toast div{background:#0e1113;border:1px solid var(--acc);padding:10px 14px;border-radius:8px;max-width:320px}
+#cityTiles{display:grid;gap:8px;grid-template-columns:repeat(auto-fill,minmax(150px,1fr))}
+#cityTiles button{display:flex;flex-direction:column;justify-content:flex-start;text-align:left;padding:10px;line-height:1.35}#cityTiles button.on{border-color:var(--acc);background:#2a3324}#cityTiles b,#cityTiles span{display:block}
 .pill{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;background:#2b3237}
 svg{display:block;width:100%}
 </style>
@@ -84,6 +86,9 @@ svg{display:block;width:100%}
 </section>
 
 <section id="travel">
+  <div class="card" style="margin-bottom:12px"><h2>Cities</h2>
+  <p class="mut">Tap a city for its stock, next restock, profit and who's attacking there.</p>
+  <div id="cityTiles"></div><div id="cityView"></div></div>
   <div class="card"><h2>Your next run</h2>
   <div class="form" style="grid-template-columns:repeat(auto-fit,minmax(200px,1fr))">
     <label>Hours until bed<input id="trvHours" type="number" step="0.25"></label>
@@ -205,7 +210,7 @@ let S={...DEF,...LS.get('settings',{})};if([14,19].includes(+S.capacity))S.capac
 let C={cash_max:200000,fee_pct:5,min_qty:10,market_every_min:30,using_xanax:false,watchlist:[],sell_list:[]};
 let server=LS.get('server','')||DEFAULT_SERVER;
 let pw=LS.get('pw','')||SS.get('pw');
-let U=null,T=null,HISTORY={},MKT=[],TRV=[];
+let U=null,T=null,HISTORY={},MKT=[],TRV=[],TRVAT=0;
 let pollTimer=null,prevAlert=null;
 const crimesDef=[['Bootlegging',48,50],['Graffiti East Side tags',50,500],['Search for Cash',50,100],['Shoplifting',15,50],['Card Skimming',10,50],['Disposal',1,25],['Cracking',4,25]];
 let CR=LS.get('crimes',crimesDef);
@@ -334,7 +339,7 @@ function notify(t,b){
 
 /* ---------- render ---------- */
 const TABS=[['now','Now'],['goals','Goals'],['today','Today'],['money','Money & bank'],['market','Market flips'],['stocks','Stocks'],['travel','Travel'],['merits','Merits'],['forum','Forum'],['settings','Settings']];
-function tab(id){document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===id));document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('on',b.dataset.t===id));LS.set('tab',id);if(id==='goals')drawChart()}
+function tab(id){document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===id));document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('on',b.dataset.t===id));LS.set('tab',id);if(id==='goals')drawChart();if(id==='travel'&&server&&pw&&(!TRV.length||Date.now()-TRVAT>300000))$('travelBtn').click()}
 $('nav').innerHTML=TABS.map(([id,n])=>`<button data-t="${id}">${n}</button>`).join('');
 $('nav').addEventListener('click',e=>{const t=e.target.dataset.t;if(t)tab(t)});
 
@@ -489,9 +494,45 @@ $('stkTbl').addEventListener('change',e=>{const id=e.target.dataset.s;if(!id)ret
 /* ---------- travel ---------- */
 $('travelBtn').addEventListener('click',async()=>{
   $('travelStatus').textContent='Loading…';
-  try{const d=await api(`/api/travel?capacity=${encodeURIComponent(S.capacity||'')}&speed=${encodeURIComponent(S.speed||1)}&cash=${encodeURIComponent(U?.money_onhand??'')}`);TRV=d.travel||[];TRVMETA=d;$('travelStatus').textContent='Loaded '+new Date().toLocaleTimeString();renderTravel()}
-  catch(e){$('travelStatus').textContent=e.message}
+  try{const d=await api(`/api/travel?capacity=${encodeURIComponent(S.capacity||'')}&speed=${encodeURIComponent(S.speed||1)}&cash=${encodeURIComponent(U?.money_onhand??'')}`);TRV=d.travel||[];TRVMETA=d;TRVAT=Date.now();$('travelStatus').textContent='Loaded '+new Date().toLocaleTimeString();renderTravel();renderCities()}
+  catch(e){$('travelStatus').textContent=e.message;if(!TRV.length)$('cityTiles').innerHTML=`<p class="bad">${esc(e.message)}</p>`}
+  try{DANGER=await api('/api/danger')}catch(e){DANGER={error:e.message}}
+  renderCities();
 });
+/* cities */
+const ago=t=>{const m=Math.max(0,Math.round((Date.now()/1000-t)/60));return m<2?'just now':m<60?m+' min ago':m<2880?Math.round(m/60)+' h ago':Math.round(m/1440)+' days ago'};
+function renderCities(){
+  if(!TRV.length)return;
+  const names={};for(const r of TRV)names[r.code]=r.country;
+  const best=c=>TRV.filter(r=>r.code===c&&r.trip>0).sort((a,b)=>b.trip-a.trip);
+  // the best item you'd find in stock if you left now, else the best one worth timing
+  const pick=c=>{const L=best(c);return L.find(r=>r.risk==='ok')||L.find(r=>r.leave_chance>=.7)||null};
+  const list=Object.keys(names).sort((a,b)=>(pick(b)?.trip??-1)-(pick(a)?.trip??-1)),ready=DANGER.players>0;
+  const risk=x=>{const n=x.muggers.filter(m=>m.place==='in').length,h=x.mugged_1h+x.hurt_1h;return `<span class="${n||h>=3?'bad':h?'warn':'mut'}" style="font-size:13px">${n?n+' known attacker'+(n>1?'s':'')+' there':h?h+' attacked in the last hour':'No attacks seen in the last hour'}</span>`};
+  $('cityTiles').innerHTML=list.map(c=>{const p=pick(c),x=DANGER.cities?.[c];
+    return `<button data-c="${c}" class="${CITY===c?'on':''}" aria-pressed="${CITY===c}"><b>${esc(names[c])}</b>${p?`<span class="good">+${fmt$(p.trip)}</span><span class="mut">${esc(p.name)}${p.risk==='ok'?'':', leave '+ist(Date.now()/1000+p.leave_in*60)}</span>`:'<span class="mut">Nothing worth flying for now</span>'}${ready&&x?risk(x):''}</button>`}).join('');
+  if(!CITY||!names[CITY]){$('cityView').innerHTML='';return}
+  const L=best(CITY),any=TRV.find(r=>r.code===CITY),x=DANGER.cities?.[CITY],cap=TRVMETA.capacity,box=(n,l,cls='')=>`<div><div class="big ${n?cls:''}" style="font-size:22px">${fmtN(n)}</div><div class="mut">${l}</div></div>`;
+  let h=`<div style="margin-top:14px;border-top:1px solid var(--ln);padding-top:12px"><h2>${esc(names[CITY])} <span class="mut">${Math.floor(any.one_way/60)}h ${String(Math.round(any.one_way%60)).padStart(2,'0')}m each way, ${cap} slots, prices from ${Math.round(any.age/60)} min ago</span></h2>
+   <h3>Stock, restock and profit</h3>`;
+  h+=L.length?`<div class="scroll"><table><tr><th>Item</th><th class="n">Stock</th><th class="n">Next restock</th><th class="n">Profit a trip</th><th class="n">In stock when you land</th><th class="n">Best time to leave</th><th class="n">Buy each</th><th class="n">Cash needed</th></tr>${L.slice(0,12).map(r=>`<tr data-run="${esc(runKey(r))}" style="cursor:pointer"><td style="white-space:normal">${esc(r.name)}</td><td class="n ${r.qty<cap?'bad':''}">${fmtN(r.qty)}</td><td class="n">${r.restock_at?ist(r.restock_at):'–'}</td>
+     <td class="n good"><b>${fmt$(r.trip)}</b></td><td class="n ${r.chance==null?'':r.chance>=.8?'good':r.chance>=.5?'warn':'bad'}">${r.chance==null?'–':Math.round(r.chance*100)+'%'}</td>
+     <td class="n">${r.leave_in==null?'–':r.leave_chance<.5?'hard to time':r.leave_in<=5?'<b class="good">now</b>':ist(Date.now()/1000+r.leave_in*60)}</td><td class="n">${fmt$(r.cost)}</td><td class="n ${r.affordable===false?'bad':''}">${fmt$(r.need_cash)}</td></tr>`).join('')}</table></div><p class="mut">Tap an item to open it in the profit calculator.</p>`:'<p class="mut">Nothing here sells for a profit right now.</p>';
+  h+='<h3 style="margin-top:14px">Muggers and attacks</h3>';
+  if(DANGER.error)h+=`<p class="bad">${esc(DANGER.error)}</p>`;
+  else if(!x)h+='<p class="mut">Loading…</p>';
+  else if(!ready)h+='<p class="mut">No player checks in the last 30 minutes. They run with the tracker every 5 minutes.</p>';
+  else{
+    h+=`<div style="display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(120px,1fr))">${box(x.mugged_15m,'mugged, last 15 min','bad')}${box(x.mugged_1h,'mugged, last hour','bad')}${box(x.hurt_1h,'attacked without a mugging, last hour','warn')}${box(x.mugged_24h+x.hurt_24h,'both, last 24 hours')}${box(x.here,'players there now')}${box(x.coming,'flying in')}</div>`;
+    h+=x.muggers.length?`<div style="margin-top:10px">${x.muggers.slice(0,10).map(m=>`<div class="row"><span><a href="https://www.torn.com/profiles.php?XID=${m.id}" target="_blank" rel="noopener">${esc(m.name||'Player '+m.id)}</a>${m.level?' <span class="mut">level '+m.level+'</span>':''}</span><span class="${m.place==='in'?'bad':'warn'}">${m.place==='in'?'there':'flying in'}, seen ${ago(m.seen)}</span><span class="mut">${m.hits?m.hits+' attack'+(m.hits>1?'s':'')+' abroad in 7 days':'attacked you before'}</span></div>`).join('')}</div>`:'<p class="mut">No known attackers seen there or flying in.</p>';
+    if(x.recent.length)h+=`<details style="margin-top:8px"><summary>Latest attacks seen</summary>${x.recent.map(r=>`<div class="row"><span>${r.kind==='mugged'?'Mugged':'Attacked'} by ${esc(r.name)}</span><span class="mut">about ${ago(r.at)}</span></div>`).join('')}</details>`;
+    h+=`<p class="mut">A sample, not everyone: ${fmtN(DANGER.players)} players in ${fmtN(DANGER.factions)} big factions checked in the last 30 minutes. A known attacker is someone seen attacking abroad in the last 7 days, or who attacked you abroad. Anonymous attackers can't be tracked.${DANGER.unread?` ${DANGER.unread} status texts couldn't be read, so some attacks may be missing.`:''}</p>`;
+  }
+  if(x?.yours?.length)h+=`<h3 style="margin-top:14px">Attacks on you here</h3>${x.yours.map(a=>`<div class="row"><span>${ist(a.at)} <span class="mut">(${ago(a.at)})</span></span><span>${a.money?'lost '+fmt$(a.money):'no money taken'}</span></div>`).join('')}`;
+  $('cityView').innerHTML=h+'</div>';
+}
+let CITY='',DANGER={};
+$('cityTiles').addEventListener('click',e=>{const c=e.target.closest('[data-c]')?.dataset.c;if(!c)return;CITY=CITY===c?'':c;renderCities();if(CITY)$('cityView').scrollIntoView({block:'nearest',behavior:'smooth'})});
 let TRVMETA={},TRVSORT={k:'hr',d:-1};
 function hoursToBed(){const [h,m]=String(C.bedtime_ist||'23:30').split(':').map(Number);const now=new Date();const ist=new Date(now.getTime()+(330+now.getTimezoneOffset())*60000);
   const bed=new Date(ist);bed.setHours(h,m||0,0,0);if(bed<=ist)bed.setDate(bed.getDate()+1);return Math.round((bed-ist)/900000)/4}
@@ -595,7 +636,7 @@ function calcShow(){
 }
 $('calcItem').addEventListener('change',e=>pickCalc(e.target.value));
 for(const k of CALC)$('calc_'+k).addEventListener('input',calcShow);
-for(const id of ['trvTbl','trvTimed'])$(id).addEventListener('click',e=>{const k=e.target.closest('[data-run]')?.dataset.run;if(k){pickCalc(k);$('calcOut').scrollIntoView({block:'center',behavior:'smooth'})}});
+for(const id of ['trvTbl','trvTimed','cityView'])$(id).addEventListener('click',e=>{const k=e.target.closest('[data-run]')?.dataset.run;if(k){pickCalc(k);$('calcOut').scrollIntoView({block:'center',behavior:'smooth'})}});
 $('trvTbl').addEventListener('click',e=>{const k=e.target.closest('th')?.dataset.k;if(!k)return;TRVSORT=TRVSORT.k===k?{k,d:-TRVSORT.d}:{k,d:(k==='country'||k==='name')?1:-1};renderTravel()});
 $('trvByHr').addEventListener('click',()=>{TRVSORT={k:'hr',d:-1};renderTravel()});$('trvByTrip').addEventListener('click',()=>{TRVSORT={k:'trip',d:-1};renderTravel()});
 for(const id of ['trvHours','trvAll','trvCash','trvFits','trvBest','trvCountry'])$(id).addEventListener('input',renderTravel);

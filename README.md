@@ -32,6 +32,10 @@ The tracker also loads `item_values` (every item's market value, daily) and send
 
 Targets live in `config.json` (Settings → Goals and reminders): daily nerve, energy, Xanax and travel profit, plus dated goals written as `<what> <number> by YYYY-MM-DD` (`total stats`, a battle stat, `level`, `nerve`, or `<crime> skill`). `goals_daily` and `crime_skills` views supply actuals; `/api/goals` adds pace and projection. Reminders: energy full in 30 min, nerve full while in Torn, landed, not in an OC (every 6 h), OC ready within the hour, evening goal check, and an overnight-run "leave by" reminder timed so the outbound lands before bedtime (return flies while you sleep). OC status changes are logged to `oc_status`.
 
+## Cities and mugger sample
+
+Torn has no list of who is in a country. `server/danger.py` reads the public statuses of members of the 144 biggest factions by respect (36 per 5-minute run, so each about every 20 minutes) and looks up known attackers one by one, up to 50 Torn calls a run. "In an Argentinian hospital", "Mugged by X" gives a mugging, its country and attacker. The last 7 days are kept in `danger.json`, new hits and texts it couldn't read go to `abroad_hits`, and `/api/danger` feeds the Travel tab. Times of muggings are worked back from the hospital time left, so they're approximate. All numbers are a sample.
+
 ## Forum summary and guide reader
 
 `server/forum.py` parses and formats; `sync_forum` in `main.py` runs it at the end of the 5-minute job, hourly, with its own state file (`forum.json`), so a forum problem can't affect the rest of the tracker. It uses Torn's API v2 forum endpoints with the same key.

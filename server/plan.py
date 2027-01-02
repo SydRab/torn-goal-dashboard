@@ -53,6 +53,12 @@ def jump_ready_at(now, live):
     return max(now, live["energy_full_at"], live["booster_at"], live["drug_at"])
 
 
+def jump_clashes(ready, windows):
+    """True if a stack jump opening at `ready` wouldn't be done 20 minutes before the next main flight can leave.
+    The flight goes first then: the energy keeps, the stock doesn't."""
+    return bool(windows) and ready < windows[0][1] and next_quarter(ready) + 35 * 60 > windows[0][0]
+
+
 def build_plan(now, live, awake, sleep, cap, main=None, others=()):
     """live: home_at, energy, energy_max, energy_full_at, booster_at, drug_at, oc_at (or None), awake_until,
     and stack = Xanax already taken in a running stack, or None.
@@ -87,14 +93,14 @@ def build_plan(now, live, awake, sleep, cap, main=None, others=()):
         ready = max(t, full, cooldown_at)
         stack_jump = None  # when the final jump opens, once every Xanax is in
         if stack is not None:
-            if stack < STACK and drug_at - t <= 45 * 60:
+            if stack < STACK and drug_at - t <= 45 * 60 and not (windows and t < windows[0][1] < drug_at + 5 * 60):
                 at, stack = max(t, drug_at), stack + 1
                 first = "Train the energy you have, then take" if stack == 1 and energy_at(at) >= 30 else "Take"
                 add(at, "xanax", f"{first} Xanax {stack} of {STACK}. No training or attacks after it.")
                 drug_at, leave = at + XANAX_GAP, max(leave, at + 5 * 60)
             if stack >= STACK:
                 stack_jump = max(t, drug_at, live["booster_at"])
-                if stack_jump - t <= 45 * 60:
+                if stack_jump - t <= 45 * 60 and not jump_clashes(stack_jump, windows):
                     at = next_quarter(stack_jump)
                     add(at, "jump", f"Stack jump: {JUMP_CANDIES} candies, then 1 Ecstasy, then train all 1,000 energy before {clock(at + 900)}.")
                     stack = stack_jump = None
@@ -135,15 +141,22 @@ def build_plan(now, live, awake, sleep, cap, main=None, others=()):
             run, last = awake, leave + span(awake) > live["awake_until"]
         if run is None and anchor:
             run = next((x for x in others if x["trip"] >= FILLER_MIN and fits(x)), None)
-        if run is None and anchor and reachable(anchor, leave):
+        jump_first = stack_jump and anchor and leave < stack_jump < min(live["awake_until"], anchor[0]) and not jump_clashes(stack_jump, windows)
+        if run is None and anchor and reachable(anchor, leave) and not jump_first:
             m, go = main["run"], max(anchor[0], leave)
             if go - leave > 20 * 60:
                 add(leave, "wait", f"Stay in Torn. No worthwhile run gets you back before the {m['name']} flight.")
             add(max(t, go - CASH_MIN * 60), "cash", f"Get ${m['need_cash']:,.0f} in cash by selling points, and no more than that.")
             there, t = go + m["one_way"] * 60, go + (m["mins"] + BUY_MIN) * 60
             until = f" (any time until {clock(anchor[1])})" if anchor[1] - go >= 10 * 60 else ""
+            due = stack is not None and stack < STACK and drug_at < t
             add(go, "main", f"Fly to {m['country']} for {cap} x {m['name']}{until}. Land {clock(there)} with a {anchor[2]:.0%} chance of stock. "
-                            f"Be on the page when you land, buy and fly straight back. Home about {clock(t)}, about ${m['trip']:,.0f} profit.", home=int(t))
+                            f"Be on the page when you land, buy and fly straight back. Home about {clock(t)}, about ${m['trip']:,.0f} profit."
+                            + (" Put 1 Xanax in your travel inventory first." if due else ""), home=int(t))
+            if due:
+                stack += 1
+                add(drug_at, "xanax", f"Take Xanax {stack} of {STACK} from your travel inventory. If you can't, take it when you land in Torn.")
+                drug_at += XANAX_GAP
             add(t, "sell", f"List the {cap} {m['name']}s just under the cheapest listing. Put the money into points when they sell.")
             windows.pop(0)
             continue
