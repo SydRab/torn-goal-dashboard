@@ -270,7 +270,7 @@ def test_whole_job_pauses_training_alerts_only_while_stacking(game, monkeypatch,
     monkeypatch.setattr(main, "fetch_user", lambda: user(energy=350, drug=0, booster=5000))
     monkeypatch.setattr(main, "fetch_oc", lambda u: None)
     monkeypatch.setattr(main, "bq_load", lambda *a: None)
-    for name in ("scan_market", "record_abroad_stock", "sync_personalstats", "sync_log", "sync_item_values", "daily_report", "sync_forum"):
+    for name in ("scan_market", "record_abroad_stock", "sync_personalstats", "sync_log", "sync_item_values", "daily_report", "sync_forum", "danger_scan"):
         monkeypatch.setattr(main, name, lambda *a, **k: [])
     monkeypatch.setattr(main, "market_alerts", lambda *a: 0)
     res = main.app.test_client().post("/tasks/track", headers={"X-Task-Token": "t"})
@@ -343,7 +343,7 @@ def test_landing_message_does_not_say_fly_again_before_the_crime(game, monkeypat
     monkeypatch.setattr(main, "fetch_user", lambda: user(energy=50, drug=5000, booster=5000))
     monkeypatch.setattr(main, "fetch_oc", lambda u: crime(2))
     monkeypatch.setattr(main, "bq_load", lambda *a: None)
-    for name in ("scan_market", "record_abroad_stock", "sync_personalstats", "sync_log", "sync_item_values", "daily_report", "sync_forum"):
+    for name in ("scan_market", "record_abroad_stock", "sync_personalstats", "sync_log", "sync_item_values", "daily_report", "sync_forum", "danger_scan"):
         monkeypatch.setattr(main, name, lambda *a, **k: [])
     monkeypatch.setattr(main, "market_alerts", lambda *a: 0)
     monkeypatch.setattr(main, "timed_reminders", lambda *a: 0)

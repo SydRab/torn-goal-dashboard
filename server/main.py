@@ -19,6 +19,7 @@ import urllib.request
 from flask import Flask, jsonify, request
 from google.cloud import bigquery, storage
 
+import danger
 import forum
 import merits
 import plan
@@ -1182,6 +1183,73 @@ def api_travel():
         return fail(e)
 
 
+# ---------------------------------------------------------------- who attacks abroad
+def danger_load():
+    """The saved scan. Unlike gcs_get, a failed read raises, so a hiccup can't wipe a week of history."""
+    b = bucket().blob("danger.json")
+    return json.loads(b.download_as_text()) if b.exists() else {}
+
+
+def danger_now():
+    """The saved scan for display, or {} when there's none."""
+    try:
+        return cached("danger", 60, danger_load)
+    except Exception as e:
+        print("danger:", e)
+        return {}
+
+
+def own_attacks():
+    """Attacks on you abroad in the last 60 days, from your log: when, country code, money taken, attacker id (None if anonymous)."""
+    def load():
+        codes = {str(v[0]): k for k, v in FLY_META.items()}
+        rows = bq_query(f"""WITH x AS (
+              SELECT ts, title, data, LAST_VALUE(CASE title WHEN 'Travel arrive' THEN JSON_VALUE(data, '$.destination') WHEN 'Travel depart' THEN '1' END
+                IGNORE NULLS) OVER (ORDER BY ts) place
+              FROM {T}.log_clean` WHERE title IN ('Travel arrive', 'Travel depart') OR title LIKE 'Attack%receive%')
+            SELECT UNIX_SECONDS(ts) ts, title, place, CAST(JSON_VALUE(data, '$.money_mugged') AS INT64) money, CAST(JSON_VALUE(data, '$.attacker') AS INT64) attacker
+            FROM x WHERE title LIKE 'Attack%' AND ts > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 60 DAY) ORDER BY ts DESC""")
+        return [{"at": r["ts"], "code": codes[r["place"]], "kind": "mugged" if "mug" in r["title"] else "attacked", "money": r["money"] or 0,
+                 "by": r["attacker"] or None} for r in rows if r["place"] in codes]
+    try:
+        return cached("own_attacks", 1800, load)
+    except Exception as e:
+        print("own attacks:", e)
+        return []
+
+
+def danger_scan(budget_s):
+    d = danger_load()
+    rows = danger.scan(d, torn, budget_s=budget_s, own={a["by"] for a in own_attacks() if a["by"]})
+    gcs_put("danger.json", d)
+    _cache["danger"] = (time.time(), d)
+    bq_load("abroad_hits", [{**r, "ts": now_iso(r["ts"]), "hit_at": now_iso(r["hit_at"])} for r in rows])
+
+
+def danger_line(code):
+    """" Danger in ..." for a message about flying there or landing, or ""."""
+    try:
+        text = danger.line(danger_now(), code, FLY[code][0], time.time())
+    except Exception as e:
+        print("danger line:", e)
+        text = ""
+    return f" {text}" if text else ""
+
+
+@app.route("/api/danger", methods=["GET", "OPTIONS"])
+def api_danger():
+    g = guard()
+    if g:
+        return g
+    try:
+        d, now, mine = danger_now(), time.time(), own_attacks()
+        players, factions = danger.checked(d, now)
+        return jsonify(at=d.get("at"), players=players, factions=factions, unread=len(d.get("unread") or []),
+                       cities={c: {**danger.city(d, c, now), "yours": [a for a in mine if a["code"] == c][:10]} for c in FLY})
+    except Exception as e:
+        return fail(e)
+
+
 # ---------------------------------------------------------------- day plan and its reminders
 WAKE_GAP_S = 4.5 * 3600   # this long without any action counts as sleep
 AWAKE_S = 14 * 3600
@@ -1398,7 +1466,7 @@ def leave_reminders(r, rows, u, place, left, oc_at, now, cap, cfg):
         until = f" Leave by {plan.clock(now + x['leave_until'] * 60)}." if x["leave_until"] >= 10 else ""
         telegram(f"Leave now for {x['country']}: {cap} x {x['name']}. {restock_text(x, now)}. You'd land about "
                  f"{plan.clock(now + x['one_way'] * 60)}, with a {x['leave_chance']:.0%} chance of stock.{until} "
-                 f"Costs {money(x['need_cash'])}, about {money(x['trip'])} profit.{' ' + short if short else ''}")
+                 f"Costs {money(x['need_cash'])}, about {money(x['trip'])} profit.{' ' + short if short else ''}{danger_line(x['code'])}")
         for y in ready:
             told.setdefault(y["name"], {})["go"] = now
         return 1
@@ -1626,7 +1694,8 @@ def plan_reminders(state, cfg, u, oc, woke):
             if best:
                 telegram(f"{when}: buy {cap} x {best['name']} ({money(best['cost'] * cap)}, {best['qty']:,} in stock, "
                          f"about {money(best['trip'])} profit), then fly back at once."
-                         + (" Be on the page the moment you land: the longer you stay there, the likelier an attack." if target and best["name"] == target["name"] else ""))
+                         + (" Be on the page the moment you land: the longer you stay there, the likelier an attack." if target and best["name"] == target["name"] else "")
+                         + danger_line(code))
                 trip["buy"], sent = True, sent + 1
             elif usual and not trip.get("wait"):
                 w = f" The usual wait is about {usual['avg_wait']:.0f} min." if usual.get("avg_wait") else ""
@@ -1993,6 +2062,12 @@ def task_track():
             sync_forum(cfg)
         except Exception as e:
             errors.append(f"forum: {e}")
+    spent = time.time() - now
+    if spent < 80:
+        try:
+            danger_scan(min(25, 100 - spent))
+        except Exception as e:
+            errors.append(f"danger: {e}")
     if errors:
         print("track errors:", errors)
     return jsonify(ok=not errors, alerts=sent, market_rows=len(rows), log_rows=log_rows, log=state.get("log"), errors=errors)

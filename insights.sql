@@ -335,3 +335,9 @@ LEFT JOIN (SELECT DISTINCT thread_id FROM `torn-tracker-518400.torn.forum_posts`
 CREATE TABLE IF NOT EXISTS `torn-tracker-518400.torn.forum_opportunities` (
   ts TIMESTAMP, rank INT64, title STRING, action STRING, why STRING, value STRING, caution STRING,
   source STRING, forum_id INT64, thread_id INT64, url STRING, expires_at TIMESTAMP);
+
+-- Muggings and attacks abroad, read from public player statuses (server/danger.py). A sample: only players in the factions checked.
+-- kind 'unread' is a status text the server didn't understand, kept so the reader can be fixed.
+CREATE TABLE IF NOT EXISTS `torn-tracker-518400.torn.abroad_hits` (
+  ts TIMESTAMP, hit_at TIMESTAMP, country STRING, kind STRING, attacker_id INT64, description STRING, details STRING)
+PARTITION BY DATE(ts);
