@@ -200,3 +200,42 @@ def test_cash_warning_is_quiet_only_while_the_money_is_for_a_run(arg):
     assert main.cash_needed_now({**user(dest="Argentina", left=900), "money_onhand": 9e6}, arg["cfg"])
     assert not main.cash_needed_now({**user(), "money_onhand": 9e6}, arg["cfg"])
     assert main.main_country(arg["cfg"]) == "arg"
+
+
+def test_stacked_energy_keeps_the_fragment_flight_and_puts_the_jump_after_it():
+    steps = build(8.4, 9.1, stack=3, energy=750, drug_at=T0 + 2.3 * H, booster_at=T0)
+    kinds = [s["kind"] for s in steps if s["kind"] in ("xanax", "main", "jump")]
+    assert kinds == ["xanax", "main", "jump"] and not any(s["kind"] == "gym" or "Candy jump" in s["text"] for s in steps)
+    jump, flight = (next(s for s in steps if s["kind"] == k) for k in ("jump", "main"))
+    assert jump["at"] >= flight["home"] and "1,000 energy" in jump["text"]
+
+
+def test_stack_jump_goes_first_when_there_is_time_and_xanax_is_carried_when_there_is_not():
+    steps = build(8.4, 9.1, stack=4, energy=1000, drug_at=T0 + 5 * H, booster_at=T0)
+    assert [s["kind"] for s in steps if s["kind"] in ("main", "jump")] == ["jump", "main"]
+    steps = build(.5, .8, stack=3, energy=750, drug_at=T0 + 2 * H, booster_at=T0)
+    flight = next(s for s in steps if s["kind"] == "main")
+    assert "travel inventory" in flight["text"] and next(s for s in steps if s["kind"] == "xanax")["at"] == T0 + 2 * H
+
+
+def test_saved_energy_starts_the_stack_without_a_date_and_stops_candy_jump_messages(arg):
+    st = today()
+    st["plan"]["prep"] = False
+    assert main.track_stack(st, arg["cfg"], user(energy=250)) is None and main.stack_taken(st) is None
+    main.track_stack(st, arg["cfg"], user(energy=750))
+    assert main.stack_taken(st) == 3
+    msgs = remind(arg, st, user(energy=750))
+    assert len(msgs) == 1 and msgs[0].startswith("Take Xanax 4 of 4 now") and not any("andy jump" in m for m in msgs)
+    main.track_stack(st, arg["cfg"], user(energy=1000))
+    assert main.stack_taken(st) == 4 and "finished" in main.track_stack(st, arg["cfg"], user(energy=5))
+    assert main.stack_taken(st) is None
+
+
+def test_stack_jump_message_waits_for_the_fragment_flight(arg):
+    r = next(r for r in main.travel_runs(arg["cfg"])[0] if r["code"] == "arg")
+    after(arg, 30 + r["leave_in"] - 20)  # the flight leaves in about 20 minutes
+    st = today()
+    main.track_stack(st, arg["cfg"], user(energy=1000))
+    msgs = remind(arg, st, user(energy=1000))
+    assert any("flight comes first" in m for m in msgs) and not any("Stack jump window" in m for m in msgs)
+    assert any("Coming up: Meteorite Fragment" in m for m in msgs)
