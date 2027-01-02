@@ -63,8 +63,8 @@ def build_plan(now, live, awake, sleep, cap):
     def energy_at(x):
         return min(top, energy + max(0, x - energy_t) / 900 * 5)
 
-    def add(at, kind, text):
-        steps.append({"at": int(at), "kind": kind, "text": text})
+    def add(at, kind, text, **more):
+        steps.append({"at": int(at), "kind": kind, "text": text, **more})
 
     for _ in range(8):
         if t >= live["awake_until"]:
@@ -136,7 +136,7 @@ def build_plan(now, live, awake, sleep, cap):
         due = stack is not None and stack < STACK and drug_at < home
         add(leave, "fly", f"Fly to {run['country']} for {cap} x {run['name']} (carry ${run['need_cash']:,.0f}). Land {clock(there)}, "
                           f"home about {clock(home)}." + (" Sleep on the way back." if last else "")
-                          + (" Put 1 Xanax in your travel inventory first." if due else ""))
+                          + (" Put 1 Xanax in your travel inventory first." if due else ""), home=int(home))
         if due and drug_at < (there + BUY_MIN * 60 if last else home):
             stack += 1
             add(drug_at, "xanax", f"Take Xanax {stack} of {STACK} from your travel inventory. If you can't, take it when you land in Torn.")
@@ -152,6 +152,8 @@ def plan_text(p, now):
     out = ["Your plan from now"]
     for s in p["steps"]:
         out.append(f"{day_clock(s['at'], now)}: {s['text']}")
+    if p.get("timed"):
+        out += ["", "TIMED TO A RESTOCK", *p["timed"]]
     if p["progress"]:
         out += ["", "TODAY'S TARGETS"]
         out += [f"{x['label']}: {x['text']}" for x in p["progress"]]
